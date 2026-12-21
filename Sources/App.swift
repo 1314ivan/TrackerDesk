@@ -1,0 +1,239 @@
+import SwiftUI
+import AppKit
+import ServiceManagement
+
+final class Panel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    var pinned = false
+    var sizing = ""
+    var desktop: NSWindow.Level {
+        .init(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
+    }
+    override func becomeKey() {
+        super.becomeKey()
+        level = pinned ? .floating : .normal
+    }
+    override func resignKey() {
+        super.resignKey()
+        level = pinned ? .floating : desktop
+    }
+}
+
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private let desk = Desk()
+    private var panels = [UUID: Panel]()
+    private var status: NSStatusItem!
+    private var settings: NSWindow?
+    private var editor: NSWindow?
+    private var timer: Timer?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        let main = NSMenu()
+        let edit = NSMenu()
+        for (name, action, key) in [("Отменить","undo:","z"),("Вырезать","cut:","x"),("Скопировать","copy:","c"),
+                                    ("Вставить","paste:","v"),("Выбрать всё","selectAll:","a")] {
+            edit.addItem(withTitle: name, action: NSSelectorFromString(action), keyEquivalent: key)
+        }
+        main.addItem(withTitle: "Правка", action: nil, keyEquivalent: "").submenu = edit
+        NSApp.mainMenu = main
+        status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        status.button?.image = NSImage(systemSymbolName: "rectangle.split.3x1", accessibilityDescription: "TrackerDesk")
+        status.button?.toolTip = "TrackerDesk · задачи Яндекс Трекера"
+        let menu = NSMenu()
+        func add(_ name: String, _ action: Selector, _ key: String = "") {
+            menu.addItem(withTitle: name, action: action, keyEquivalent: key).target = self
+        }
+        add("Показать панели", #selector(show))
+        add("Скрыть панели", #selector(hide))
+        add("Обновить всё", #selector(refresh), "r")
+        menu.addItem(.separator())
+        add("Новый виджет…", #selector(newPanel))
+        add("Настройки…", #selector(configure), ",")
+        menu.addItem(.separator())
+        add("Завершить TrackerDesk", #selector(quit), "q")
+        status.menu = menu
+        desk.layout = { [weak self] in self?.layout() }
+        desk.closeEditor = { [weak self] in self?.editor?.close() }
+        desk.edit = { [weak self] column in
+            if let column { self?.edit(column) } else { self?.configure() }
+        }
+        layout()
+        timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.desk.refresh(dueOnly: true) }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(refresh),
+            name: NSWorkspace.didWakeNotification, object: nil)
+        Task {
+            await desk.restoreConnection()
+            refresh()
+            if !desk.canSearch || desk.cleanupNeeded { configure() }
+        }
+    }
+
+    private func create(group: UUID, size: NSSize, sizing: String) -> Panel {
+        let panel = Panel(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless, .resizable],
+                          backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
+        panel.isFloatingPanel = false
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.acceptsMouseMovedEvents = true
+        panel.minSize = NSSize(width: 266, height: 245)
+        panel.title = "TrackerDesk"
+        let board = Board(desk: desk, group: group) { [weak panel] in panel?.orderOut(nil) }
+        let host = NSHostingView(rootView: board)
+        host.sizingOptions = []
+        panel.contentView = host
+        panel.center()
+        if let screen = panel.screen {
+            let frame = screen.visibleFrame
+            let offset = CGFloat(panels.count % 5) * 32
+            panel.setFrameTopLeftPoint(NSPoint(x: frame.minX + 28 + offset, y: frame.maxY - 30 - offset))
+        }
+        panel.setFrameAutosaveName("TrackerDesk-\(group)")
+        panel.sizing = sizing
+        return panel
+    }
+
+    private func layout() {
+        let groups = Dictionary(grouping: desk.prefs.columns.filter { !$0.hidden }, by: \.group)
+        for id in Array(panels.keys) where groups[id] == nil { panels.removeValue(forKey: id)?.close() }
+        for (id, members) in groups {
+            let bounds = panels[id]?.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1200, height: 800)
+            let width = members.reduce(20.0) { $0 + $1.width } + Double(members.count - 1) * 14
+            let size = NSSize(width: min(width, bounds.width - 50), height: min(590, bounds.height - 70))
+            let fresh = panels[id] == nil
+            let sizing = members.map(\.sizingKey).joined()
+            let panel = panels[id] ?? create(group: id, size: size, sizing: sizing)
+            panels[id] = panel
+            if sizing != panel.sizing {
+                panel.sizing = sizing
+                var frame = panel.frame
+                frame.size.width = size.width
+                frame.origin.x = max(bounds.minX, min(frame.minX, bounds.maxX - size.width))
+                panel.setFrame(frame, display: true)
+            }
+            panel.pinned = desk.prefs.floating
+            panel.level = panel.pinned ? .floating : (panel.isKeyWindow ? .normal : panel.desktop)
+            panel.collectionBehavior = desk.prefs.spaces ? [.canJoinAllSpaces, .stationary, .ignoresCycle] : [.stationary, .ignoresCycle]
+            panel.hasShadow = !desk.prefs.useGlass
+            switch desk.prefs.useGlass ? "Тёмная" : desk.prefs.theme {
+            case "Светлая": panel.appearance = NSAppearance(named: .aqua)
+            case "Тёмная": panel.appearance = NSAppearance(named: .darkAqua)
+            default: panel.appearance = nil
+            }
+            if fresh { panel.orderFrontRegardless() }
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        show()
+        return true
+    }
+
+    @objc func show() {
+        NSApp.activate()
+        for panel in panels.values {
+            panel.level = panel.pinned ? .floating : .normal
+            panel.orderFrontRegardless()
+        }
+        panels.values.first?.makeKey()
+    }
+    func applicationDidResignActive(_ notification: Notification) {
+        for panel in panels.values where !panel.pinned { panel.level = panel.desktop }
+    }
+    @objc func hide() { panels.values.forEach { $0.orderOut(nil) } }
+    @objc func refresh() { desk.refresh() }
+    @objc func quit() { NSApp.terminate(nil) }
+    @objc func newPanel() { edit(Column(group: UUID(), name: "Новая колонка", source: "")) }
+
+    private func window<V: View>(_ title: String, height: CGFloat, _ view: V) -> NSWindow {
+        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: min(height, (NSScreen.main?.visibleFrame.height ?? 800) - 60)),
+                           styleMask: [.titled,.closable,.resizable], backing: .buffered, defer: false)
+        win.delegate = self
+        win.title = title
+        win.minSize = NSSize(width: 465, height: 380)
+        win.isReleasedWhenClosed = false
+        win.level = .floating
+        let host = NSHostingView(rootView: view)
+        host.sizingOptions = []
+        win.contentView = host
+        win.center()
+        return win
+    }
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        if window === settings {
+            desk.cancelVerification()
+            settings = nil
+        } else if window === editor {
+            desk.cancelPreview()
+            editor = nil
+        }
+    }
+
+    private func eraseAndQuit() throws {
+        guard let id = Bundle.main.bundleIdentifier else { throw DeskError("Не удалось определить приложение.") }
+        guard NSRunningApplication.runningApplications(withBundleIdentifier: id).count <= 1 else {
+            throw DeskError("Сначала завершите другие запущенные копии TrackerDesk.")
+        }
+        let login = SMAppService.mainApp
+        if login.status == .enabled || login.status == .requiresApproval {
+            try login.unregister()
+        }
+        try desk.eraseLocalData()
+        timer?.invalidate()
+        for panel in panels.values {
+            panel.setFrameAutosaveName("")
+            panel.close()
+        }
+        panels.removeAll()
+        UserDefaults.standard.removePersistentDomain(forName: id)
+        quit()
+    }
+
+    @objc func configure() {
+        if settings?.isVisible != true {
+            let view = SettingsView(desk: desk) { [weak self] in try self?.eraseAndQuit() }
+            settings = window("TrackerDesk · Настройки", height: 620, view)
+        }
+        NSApp.activate()
+        settings?.makeKeyAndOrderFront(nil)
+    }
+    private func edit(_ column: Column) {
+        guard !desk.readingCredentials, desk.credentialError == nil, !desk.recoveryNeeded, !desk.needsBinding else {
+            configure()
+            return
+        }
+        if editor?.isVisible != true {
+            let view = Editor(desk: desk, col: column, creating: !desk.prefs.columns.contains { $0.id == column.id }) { [weak self] in self?.editor?.close() }
+            editor = window("TrackerDesk · Колонка", height: 735, view)
+        }
+        NSApp.activate()
+        editor?.makeKeyAndOrderFront(nil)
+    }
+}
+
+@main struct TrackerDesk {
+    @MainActor static func main() async {
+        if CommandLine.arguments.contains("--import-env") {
+            do {
+                let vault = Vault()
+                guard try await vault.read() == nil else { throw DeskError("Подключение уже сохранено.") }
+                let env = ProcessInfo.processInfo.environment
+                var connection = Connection(org: env["TRACKER_ORG_ID"] ?? env["TRACKER_CLOUD_ORG_ID"] ?? "",
+                                            cloud: env["TRACKER_ORG_ID"] == nil, token: env["TRACKER_TOKEN"] ?? "")
+                connection.userID = try await Tracker(connection: connection).verify()
+                try vault.insert(connection)
+                print("Подключение проверено и сохранено в Связке ключей.")
+            } catch { print(error.localizedDescription); exit(1) }
+            return
+        }
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
+    }
+}

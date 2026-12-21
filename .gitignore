@@ -1,0 +1,40 @@
+# Build products and local packaging
+/build/
+/dist/
+.build/
+DerivedData/
+*.app/
+*.dSYM/
+*.xcarchive/
+*.zip
+*.dmg
+*.pkg
+
+# macOS and IDE state
+.DS_Store
+._*
+.swiftpm/
+xcuserdata/
+*.xcuserstate
+.idea/
+.vscode/
+
+# Never commit credentials, local preferences or cached Tracker responses
+.env
+.env.*
+*.keychain*
+*.pem
+*.p12
+*.mobileprovision
+*.provisionprofile
+*.log
+settings.json
+**/Application Support/
+*.local.*
+/cache/
+/work/
+# Legacy per-column snapshots and private recovery copies
+????????-????-????-????-????????????-????????-????-????-????-????????????.json
+settings-*.backup
+/tasks/trackerdesk-audit.md
+/tasks/trackerdesk-plan.md
