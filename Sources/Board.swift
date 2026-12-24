@@ -136,9 +136,48 @@ private struct Lane: View {
     let column: Column
     let mergedHeader: Bool
     let showControls: Bool
+    @LocalState private var searchText = ""
+    @FocusState private var searchFocused: Bool
     var glass: Bool { desk.prefs.useGlass }
     var feed: Feed { desk.feeds[column.id] ?? Feed() }
+
+    private func searchField(matchCount: Int) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").accessibilityHidden(true)
+            TextField("Ключ или название", text: $searchText)
+                .textFieldStyle(.plain)
+                .accessibilityLabel("Поиск в колонке «\(column.name)»")
+                .focused($searchFocused)
+                .onExitCommand {
+                    searchText = ""
+                    searchFocused = false
+                }
+            if !searchText.trimmed.isEmpty, let snapshot = feed.snapshot {
+                Text("\(matchCount) из \(snapshot.issues.count)")
+                    .font(.caption.monospacedDigit()).fixedSize()
+            }
+            if !searchText.isEmpty {
+                Button {
+                    searchText = ""
+                    searchFocused = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill").frame(width: 20, height: 24)
+                }.buttonStyle(.plain).help("Очистить поиск").accessibilityLabel("Очистить поиск")
+            }
+        }
+        .font(.system(size: 12))
+        .padding(.leading, 9).padding(.trailing, 4).frame(height: 27)
+        .background(.primary.opacity(glass ? 0.12 : 0.07), in: RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(glass ? Color.white.opacity(0.7) : Color.accentColor, lineWidth: searchFocused ? 1 : 0)
+                .allowsHitTesting(false)
+        }
+        .padding(.horizontal, glass ? 8 : 2)
+    }
+
     var body: some View {
+        let issues = feed.snapshot?.issues(matching: searchText) ?? []
         VStack(spacing: glass ? 2 : 8) {
             if !mergedHeader {
                 HStack(spacing: 6) {
@@ -148,21 +187,22 @@ private struct Lane: View {
                         .opacity(showControls ? 1 : 0).allowsHitTesting(showControls)
                 }.padding(.horizontal, glass ? 9 : 5)
             }
+            searchField(matchCount: issues.count)
             if let error = feed.error {
                 Text(error).font(.caption).foregroundStyle(glass ? Color.white : Color.orange)
                     .lineLimit(3).help(error).padding(.horizontal, 8)
             }
-            if let snapshot = feed.snapshot, !snapshot.issues.isEmpty {
+            if !issues.isEmpty {
                 ScrollView {
                     LazyVStack(spacing: glass ? 0 : 7) {
-                        ForEach(snapshot.issues) { issue in
-                            if glass && issue.id != snapshot.issues.first?.id {
+                        ForEach(issues) { issue in
+                            if glass && issue.id != issues.first?.id {
                                 Color.white.opacity(0.23).frame(height: 0.5).padding(.horizontal, 8)
                             }
                             Card(issue: issue, column: column, glass: glass)
                         }
                     }.padding(.horizontal, 2).padding(.bottom, 4)
-                }.id(column.source)
+                }.id(searchText)
                 .mask {
                     if glass {
                         VStack(spacing: 0) {
@@ -171,6 +211,11 @@ private struct Lane: View {
                         }
                     } else { Color.black }
                 }
+            } else if let snapshot = feed.snapshot, !snapshot.issues.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass").font(.title2)
+                    Text("Совпадений нет")
+                }.foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 VStack(spacing: 8) {
                     Image(systemName: feed.error != nil ? "wifi.exclamationmark" : "tray").font(.title2)
@@ -191,6 +236,7 @@ private struct Lane: View {
             }.font(.system(size: 11)).foregroundStyle(glass ? Color.white.opacity(0.78) : Color.secondary)
                 .padding(.leading, glass ? 10 : 5).padding(.trailing, glass ? 4 : 0)
         }
+        .onChange(of: column.source) { searchText = "" }
     }
 }
 

@@ -1,5 +1,23 @@
 import Foundation
 @main struct Tests {
+    static func checkColumnSearch() throws {
+        let json = """
+        [
+            {"key":"DEMO-127","summary":"Проверить сборку для macOS"},
+            {"key":"OPS-12","summary":"Проверить отчёт"},
+            {"key":"DEMO-108","summary":"Сборка C++"}
+        ]
+        """
+        let issues = try JSONDecoder().decode([Issue].self, from: Data(json.utf8))
+        let snapshot = Snapshot(issues: issues, total: 40, time: Date())
+        precondition(snapshot.issues(matching: "12").map(\.key) == ["DEMO-127", "OPS-12"])
+        precondition(snapshot.issues(matching: " СБОРК  demo ").map(\.key) == ["DEMO-127", "DEMO-108"])
+        precondition(snapshot.issues(matching: "c++").map(\.key) == ["DEMO-108"])
+        precondition(snapshot.issues(matching: "ops сборка").isEmpty)
+        precondition(snapshot.issues(matching: " \t\n").map(\.key) == issues.map(\.key))
+        print("Column search OK")
+    }
+
     static func checkAppearance() throws {
         var old = Preferences()
         old.interval = 120
@@ -17,6 +35,7 @@ import Foundation
 
     static func main() async throws {
         try checkAppearance()
+        try checkColumnSearch()
         func check(_ input: String, _ key: String, _ value: String) throws {
             let object = try JSONSerialization.jsonObject(with: Search(input).body) as! [String: Any]
             precondition(String(describing: object[key]!) == value)

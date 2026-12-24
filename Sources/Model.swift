@@ -154,6 +154,18 @@ struct Preferences: Codable {
     }
 }
 
+extension Snapshot {
+    func issues(matching text: String) -> [Issue] {
+        let terms = text.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !terms.isEmpty else { return issues }
+        return issues.filter { issue in
+            terms.allSatisfy { term in
+                issue.key.localizedStandardContains(term) || issue.summary.localizedStandardContains(term)
+            }
+        }
+    }
+}
+
 struct Feed {
     var snapshot: Snapshot?
     var loading = false
