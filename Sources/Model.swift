@@ -221,18 +221,26 @@ struct Feed {
         credentialError = nil
         defer { readingCredentials = false }
         do {
-            connection = try await vault.read()
+            let saved = try await vault.read()
+            bindDefaultColumns(to: saved)
+            connection = saved
         } catch {
             credentialError = "Не удалось открыть сохранённое подключение. Повторите попытку и проверьте запрос macOS."
-            return
         }
-        if newSettings {
-            prefs.owner = connection?.scope
-            do {
-                try store.write(prefs)
-                newSettings = false
-            } catch { recoveryNeeded = true }
-        }
+    }
+
+    private func bindDefaultColumns(to account: Connection?) {
+        guard !recoveryNeeded else { return }
+        let defaultSources = Set(Column.initial().map(\.source))
+        guard newSettings || (account != nil && prefs.owner == nil &&
+                              prefs.columns.allSatisfy { defaultSources.contains($0.source) }) else { return }
+        var next = prefs
+        next.owner = account?.scope
+        do {
+            try store.write(next)
+            newSettings = false
+            prefs = next
+        } catch { recoveryNeeded = true }
     }
 
     func retryCleanup() {
@@ -336,6 +344,7 @@ struct Feed {
     private func switchConnection(to account: Connection?) {
         cancelLoads()
         closeEditor()
+        bindDefaultColumns(to: account)
         connection = account
         warning = nil
         accessExpired = false

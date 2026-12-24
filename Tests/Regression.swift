@@ -83,6 +83,7 @@ import Foundation
         try await storage(root.appending(path: "storage"))
         try await editing(root.appending(path: "editing"))
         try await access(root.appending(path: "access"))
+        try await unboundDefaults(root.appending(path: "unbound-defaults"))
         try await profiles(root.appending(path: "profiles"))
         try await cancellation(root.appending(path: "cancellation"))
         print("Storage, access, account changes, cancellation, editor and pagination OK")
@@ -133,10 +134,8 @@ import Foundation
         precondition(fresh.connection == nil && fresh.prefs.owner == nil && !fresh.recoveryNeeded)
         var message = ""
         fresh.connect(account) { message = $0 }
-        try await until { !fresh.connecting }
-        precondition(fresh.needsBinding)
-        fresh.bindColumns(useDefaults: false)
-        precondition(!fresh.needsBinding && message == "Подключено.")
+        try await until { !fresh.connecting && fresh.feeds.count == 3 && fresh.feeds.values.allSatisfy { $0.snapshot != nil } }
+        precondition(fresh.canSearch && message == "Подключено.")
         let obstacle = folder.appending(path: "settings-\(UUID()).backup")
         try files.createDirectory(at: obstacle, withIntermediateDirectories: false)
         precondition((try? fresh.eraseLocalData()) == nil)
@@ -264,6 +263,33 @@ import Foundation
         let restarted = Desk(folder: folder, vault: vault, client: server.client)
         await restarted.restoreConnection()
         precondition(restarted.feeds.isEmpty)
+    }
+
+    private static func unboundDefaults(_ folder: URL) async throws {
+        let store = SettingsStore(folder: folder)
+        try store.prepare()
+        var saved = Preferences()
+        saved.columns[0].width = 340
+        saved.columns[1].hidden = true
+        try store.write(saved)
+
+        let server = Server()
+        let vault = TestVault()
+        vault.account = account
+        let desk = Desk(folder: folder, vault: vault, client: server.client)
+        await desk.restoreConnection()
+        desk.refresh()
+        try await until { desk.feeds.count == 2 && desk.feeds.values.allSatisfy { $0.snapshot != nil } }
+        let bound = try store.read()
+        precondition(desk.canSearch && bound?.owner == account.scope && bound?.columns == saved.columns)
+
+        var differentAccount = account
+        differentAccount.scope = UUID()
+        vault.account = differentAccount
+        let restart = Desk(folder: folder, vault: vault, client: server.client)
+        await restart.restoreConnection()
+        restart.refresh()
+        precondition(restart.needsBinding && restart.feeds.isEmpty)
     }
 
     private static func profiles(_ folder: URL) async throws {

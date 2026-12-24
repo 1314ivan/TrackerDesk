@@ -217,23 +217,32 @@ final class Panel: NSPanel {
 }
 
 @main struct TrackerDesk {
-    @MainActor static func main() async {
+    @MainActor static func main() {
         if CommandLine.arguments.contains("--import-env") {
-            do {
-                let vault = Vault()
-                guard try await vault.read() == nil else { throw DeskError("Подключение уже сохранено.") }
-                let env = ProcessInfo.processInfo.environment
-                var connection = Connection(org: env["TRACKER_ORG_ID"] ?? env["TRACKER_CLOUD_ORG_ID"] ?? "",
-                                            cloud: env["TRACKER_ORG_ID"] == nil, token: env["TRACKER_TOKEN"] ?? "")
-                connection.userID = try await Tracker(connection: connection).verify()
-                try vault.insert(connection)
-                print("Подключение проверено и сохранено в Связке ключей.")
-            } catch { print(error.localizedDescription); exit(1) }
-            return
+            Task { await importConnection() }
+            dispatchMain()
         }
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
+        // Start AppKit outside an async main-actor job so it can run startup tasks.
         withExtendedLifetime(delegate) { app.run() }
+    }
+
+    @MainActor private static func importConnection() async -> Never {
+        do {
+            let vault = Vault()
+            guard try await vault.read() == nil else { throw DeskError("Подключение уже сохранено.") }
+            let env = ProcessInfo.processInfo.environment
+            var connection = Connection(org: env["TRACKER_ORG_ID"] ?? env["TRACKER_CLOUD_ORG_ID"] ?? "",
+                                        cloud: env["TRACKER_ORG_ID"] == nil, token: env["TRACKER_TOKEN"] ?? "")
+            connection.userID = try await Tracker(connection: connection).verify()
+            try vault.insert(connection)
+            print("Подключение проверено и сохранено в Связке ключей.")
+            exit(0)
+        } catch {
+            print(error.localizedDescription)
+            exit(1)
+        }
     }
 }
