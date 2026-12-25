@@ -14,6 +14,52 @@ struct IntervalPicker: View {
     }
 }
 
+private struct QueuePicker: View {
+    @ObservedObject var desk: Desk
+    @Binding var selection: String?
+    @LocalState private var queues = [TrackerQueue]()
+    @LocalState private var loading = false
+    @LocalState private var errorMessage = ""
+    @LocalState private var reload = UUID()
+
+    var body: some View {
+        HStack {
+            Picker("Очередь", selection: $selection) {
+                Text("Все очереди").tag(String?.none)
+                if let selection, !queues.contains(where: { $0.key == selection }) {
+                    Text(selection).tag(Optional(selection))
+                }
+                ForEach(queues, id: \.key) { queue in
+                    Text("\(queue.key) · \(queue.name)").tag(Optional(queue.key))
+                }
+            }.pickerStyle(.menu)
+            if loading {
+                ProgressView().controlSize(.small)
+            } else {
+                Button("Обновить список очередей", systemImage: "arrow.clockwise") {
+                    reload = UUID()
+                }.labelStyle(.iconOnly).buttonStyle(.borderless).help("Обновить список очередей")
+            }
+        }
+        .task(id: reload) {
+            loading = true
+            errorMessage = ""
+            defer { if !Task.isCancelled { loading = false } }
+            do {
+                let result = try await desk.availableQueues()
+                try Task.checkCancellation()
+                queues = result
+                if queues.isEmpty { errorMessage = "Нет доступных очередей." }
+            } catch {
+                if !Task.isCancelled { errorMessage = error.localizedDescription }
+            }
+        }
+        if !errorMessage.isEmpty {
+            Text(errorMessage).font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
 struct Editor: View {
     @ObservedObject var desk: Desk
     @LocalState var col: Column
@@ -57,6 +103,10 @@ struct Editor: View {
                     }
                 }
                 Section("Ссылка на поиск, запрос, ID фильтра или JSON 2.0") {
+                    QueuePicker(desk: desk, selection: $col.queueKey)
+                        .onChange(of: col.queueKey) { desk.cancelPreview(); message = "" }
+                    Text("Чтобы показать всю очередь, выберите её и оставьте запрос пустым.")
+                        .font(.caption).foregroundStyle(.secondary)
                     TextEditor(text: $col.source).font(.system(size: 12, design: .monospaced))
                         .frame(height: 60).onChange(of: col.source) { desk.cancelPreview(); message = "" }
                     HStack {
@@ -64,7 +114,7 @@ struct Editor: View {
                         if desk.testing { ProgressView().controlSize(.small) }
                         Text(desk.previewMessage).font(.caption).textSelection(.enabled).lineLimit(3)
                     }
-                    Stepper("Лимит задач · \(col.limit)", value: $col.limit, in: Tracker.limits)
+                    Stepper("Загружать за раз · \(col.limit)", value: $col.limit, in: Tracker.limits)
                     IntervalPicker(seconds: $col.interval, individual: true)
                 }
                 Section("Поля карточки") {

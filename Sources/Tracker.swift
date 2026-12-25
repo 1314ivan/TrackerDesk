@@ -28,9 +28,12 @@ struct Search {
     let body: Data
     let label: String
 
-    static func normalizedSource(_ input: String) throws -> String {
+    static func normalizedSource(_ input: String, queueKey: String? = nil) throws -> String {
+        if let queueKey, !TrackerQueue.validKey(queueKey) {
+            throw DeskError("Выберите корректную очередь.")
+        }
         let value = input.trimmed
-        guard !value.isEmpty else { throw DeskError("Введите запрос или ссылку на поиск.") }
+        guard !value.isEmpty || queueKey != nil else { throw DeskError("Выберите очередь или введите запрос.") }
         guard isLink(value) else { return value }
         let parts = value.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
         if parts.count == 2 {
@@ -51,66 +54,118 @@ struct Search {
             value.range(of: #"^_?[a-zA-Z][a-zA-Z0-9_.-]*="#, options: .regularExpression) != nil
     }
 
-    init(_ input: String) throws {
-        let value = try Self.normalizedSource(input)
-        if value.hasPrefix("{") {
-            try self.init(json: value)
-        } else if Self.isLink(value) {
-            try self.init(link: value)
-        } else if value.range(of: #"^[+-]?[0-9]+$"#, options: .regularExpression) != nil {
-            guard let id = Int(value), id > 0 else { throw DeskError("Нужен положительный ID фильтра.") }
-            try self.init(["filterId": id], "Фильтр №" + value)
-        } else {
-            try self.init(["query": value], "Запрос")
-        }
-    }
-
-    private init(_ object: [String: Any], _ label: String) throws {
-        body = try JSONSerialization.data(withJSONObject: object)
-        self.label = label
-    }
-
-    private init(json: String) throws {
-        guard let object = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
-              !object.isEmpty else { throw DeskError("Ожидается непустой JSON-объект.") }
-        let wrappers = Set(object.keys).intersection(["query", "query2", "filterId"])
-        if wrappers.isEmpty {
-            try self.init(["query2": object], "Запрос 2.0")
-            return
-        }
-        guard object.count == 1 else { throw DeskError("Оставьте один запрос в JSON.") }
-        if let inner = object["query2"] as? [String: Any], !inner.isEmpty {
-            try self.init(["query2": inner], "Запрос 2.0")
-        } else if let query = object["query"] as? String, !query.trimmed.isEmpty {
-            try self.init(["query": query], "Запрос")
-        } else if let number = object["filterId"] as? NSNumber,
-                  CFGetTypeID(number) != CFBooleanGetTypeID(), let id = number as? Int, id > 0 {
-            try self.init(["filterId": id], "Фильтр №\(id)")
-        } else {
-            throw DeskError("Проверьте JSON. Нужен непустой query, объект query2 или положительный filterId.")
-        }
-    }
-
-    private init(link: String) throws {
-        let parameters = try TrackerLink(link)
-        if let selector = parameters.selector {
-            switch selector.name {
-            case "filterId", "_f", "filter":
-                guard let id = Int(selector.value), id > 0 else { throw DeskError("Нужен числовой ID фильтра.") }
-                try self.init(["filterId": id], "Фильтр №\(id)")
-            case "query2", "_q2":
-                try self.init(json: selector.value)
-            default:
-                if selector.value.hasPrefix("{") {
-                    try self.init(json: selector.value)
-                } else {
-                    try self.init(["query": selector.value], "Запрос из ссылки")
+    init(_ input: String, queueKey: String? = nil) throws {
+        let value = try Self.normalizedSource(input, queueKey: queueKey)
+        let criteria = try Criteria(value)
+        let object: [String: Any]
+        switch criteria {
+        case .query(let text):
+            object = ["query": queueKey.map { Self.scopedQuery(text, queue: $0) } ?? text]
+            label = value.isEmpty ? "Вся очередь" : "Запрос"
+        case .fields(var fields, let order):
+            if let queueKey {
+                if let queues = fields["queue"], !queues.contains(where: { $0.uppercased() == queueKey }) {
+                    throw DeskError("В ссылке другая очередь. Измените выбор или уберите queue из ссылки.")
                 }
+                fields["queue"] = [queueKey]
             }
-        } else {
-            var object: [String: Any] = ["filter": parameters.fields]
-            if let order = parameters.order { object["order"] = order }
-            try self.init(object, "Фильтр из ссылки")
+            var filter: [String: Any] = ["filter": fields]
+            filter["order"] = order
+            object = filter
+            label = "Фильтр из ссылки"
+        case .query2(let query):
+            object = ["query2": Self.scopedJSON(query, queue: queueKey)]
+            label = "Запрос 2.0"
+        case .filterID(let id):
+            if let queueKey {
+                let include = ["$include": ["include.id": ["$eq": id]]]
+                object = ["query2": Self.scopedJSON(include, queue: queueKey)]
+            } else {
+                object = ["filterId": id]
+            }
+            label = "Фильтр №\(id)"
+        }
+        body = try JSONSerialization.data(withJSONObject: object)
+    }
+
+    // Group alternatives under the queue condition, keeping the sort clause outside.
+    private static func scopedQuery(_ text: String, queue: String) -> String {
+        let scope = "Queue: \(queue)"
+        if text.isEmpty { return scope + #" "Sort by": Updated DESC"# }
+        let sort = text.range(of: #"(?i)(?:^|\s)"sort by"\s*:"#, options: .regularExpression)
+        let end = sort?.lowerBound ?? text.endIndex
+        let conditions = String(text[..<end]).trimmed
+        let order = String(text[end...]).trimmed
+        var query = scope
+        if !conditions.isEmpty { query += " AND (\(conditions))" }
+        if !order.isEmpty { query += " " + order }
+        return query
+    }
+
+    private static func scopedJSON(_ query: [String: Any], queue: String?) -> [String: Any] {
+        guard let queue else { return query }
+        return ["$and": [["queue": ["$eq": queue]], query]]
+    }
+
+    private enum Criteria {
+        case query(String)
+        case fields([String: [String]], order: String?)
+        case query2([String: Any])
+        case filterID(Int)
+
+        init(_ value: String) throws {
+            if value.hasPrefix("{") {
+                try self.init(json: value)
+            } else if Search.isLink(value) {
+                try self.init(link: value)
+            } else if value.range(of: #"^[+-]?[0-9]+$"#, options: .regularExpression) != nil {
+                guard let id = Int(value), id > 0 else { throw DeskError("Нужен положительный ID фильтра.") }
+                self = .filterID(id)
+            } else {
+                self = .query(value)
+            }
+        }
+
+        private init(json: String) throws {
+            guard let object = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
+                  !object.isEmpty else { throw DeskError("Ожидается непустой JSON-объект.") }
+            let wrappers = Set(object.keys).intersection(["query", "query2", "filterId"])
+            if wrappers.isEmpty {
+                self = .query2(object)
+                return
+            }
+            guard object.count == 1 else { throw DeskError("Оставьте один запрос в JSON.") }
+            if let inner = object["query2"] as? [String: Any], !inner.isEmpty {
+                self = .query2(inner)
+            } else if let query = object["query"] as? String, !query.trimmed.isEmpty {
+                self = .query(query)
+            } else if let number = object["filterId"] as? NSNumber,
+                      CFGetTypeID(number) != CFBooleanGetTypeID(), let id = number as? Int, id > 0 {
+                self = .filterID(id)
+            } else {
+                throw DeskError("Проверьте JSON. Нужен непустой query, объект query2 или положительный filterId.")
+            }
+        }
+
+        private init(link: String) throws {
+            let parameters = try TrackerLink(link)
+            if let selector = parameters.selector {
+                switch selector.name {
+                case "filterId", "_f", "filter":
+                    guard let id = Int(selector.value), id > 0 else { throw DeskError("Нужен числовой ID фильтра.") }
+                    self = .filterID(id)
+                case "query2", "_q2":
+                    try self.init(json: selector.value)
+                default:
+                    if selector.value.hasPrefix("{") {
+                        try self.init(json: selector.value)
+                    } else {
+                        self = .query(selector.value)
+                    }
+                }
+            } else {
+                self = .fields(parameters.fields, order: parameters.order)
+            }
         }
     }
 }
@@ -208,6 +263,15 @@ private struct TrackerLink {
     }
 }
 
+struct TrackerQueue: Decodable, Equatable {
+    let key: String
+    let name: String
+
+    static func validKey(_ key: String) -> Bool {
+        key.range(of: #"^[A-Z][A-Z0-9_]*\z"#, options: .regularExpression) != nil
+    }
+}
+
 struct Ref: Codable {
     let key: String?
     let display: String?
@@ -223,10 +287,35 @@ struct Issue: Codable, Identifiable {
     var url: URL { URL(string: "https://tracker.yandex.ru/")!.appendingPathComponent(key) }
 }
 
-struct Snapshot: Codable {
+struct IssueMatcher {
+    private let terms: [String]
+
+    init(_ text: String) {
+        terms = text.split(whereSeparator: \.isWhitespace).map(String.init)
+    }
+
+    func matches(key: String, summary: String) -> Bool {
+        terms.allSatisfy { key.localizedStandardContains($0) || summary.localizedStandardContains($0) }
+    }
+}
+
+struct IssueTitle: Decodable {
+    let key: String
+    let summary: String
+}
+
+enum IssueLoad {
+    case refresh(pages: Int)
+    case more(Snapshot)
+}
+
+struct Snapshot {
     let issues: [Issue]
     let total: Int?
     let time: Date
+    var loadedPages = 1
+    var hasNext = false
+    var searchedCount: Int?
 }
 
 // Never forward organization or OAuth headers to another location.
@@ -347,29 +436,146 @@ struct Tracker {
         throw DeskError("Трекер не вернул профиль.")
     }
 
+    func queues() async throws -> [TrackerQueue] {
+        let pageSize = 50
+        var queues = [TrackerQueue]()
+        var seen = Set<String>()
+        var page = 1
+        while true {
+            let (data, response) = try await request("queues?includeDeleted=false&perPage=\(pageSize)&page=\(page)")
+            guard let batch = try? JSONDecoder().decode([TrackerQueue].self, from: data),
+                  batch.allSatisfy({ TrackerQueue.validKey($0.key) && !$0.name.trimmed.isEmpty }) else {
+                throw DeskError("Не удалось прочитать список очередей.")
+            }
+            let previousCount = queues.count
+            for queue in batch where seen.insert(queue.key).inserted { queues.append(queue) }
+            let totalPages = response.value(forHTTPHeaderField: "X-Total-Pages").flatMap(Int.init)
+            let isLastPage = totalPages.map { page >= $0 } ?? (batch.count < pageSize)
+            if isLastPage { break }
+            guard queues.count > previousCount else { throw DeskError("Трекер повторил страницу очередей.") }
+            page += 1
+        }
+        return queues.sorted { $0.key < $1.key }
+    }
+
     static let limits = 1...200
 
-    func load(_ search: Search, limit: Int) async throws -> Snapshot {
-        guard Self.limits.contains(limit) else { throw DeskError("Лимит задач должен быть от 1 до 200.") }
-        let fields = "summary,status,priority,assignee,deadline,tags,type,createdBy,updatedAt,estimation,queue"
-        let size = min(50, limit)
-        var issues = [Issue]()
-        var total: Int?
-        var seen = Set<String>()
-        // Allow two extra pages if tasks move between pages while we load.
-        let pageBudget = (limit + size - 1) / size + 2
-        for page in 1...pageBudget {
-            try Task.checkCancellation()
-            let path = "issues/_search?fields=\(fields)&perPage=\(size)&page=\(page)"
-            let (data, response) = try await request(path, body: search.body)
-            let batch: [Issue]
-            do { batch = try JSONDecoder().decode([Issue].self, from: data) }
-            catch { throw DeskError("Не удалось прочитать ответ Трекера.") }
-            total = response.value(forHTTPHeaderField: "X-Total-Count").flatMap(Int.init) ?? total
-            let previousCount = issues.count
-            issues += batch.filter { seen.insert($0.id).inserted }
-            if issues.count == previousCount || batch.count < size || issues.count >= min(total ?? limit, limit) { break }
+    private static let cardFields = "summary,status,priority,assignee,deadline,tags,type,createdBy,updatedAt,estimation,queue"
+
+    private func issuePage<Item: Decodable>(_ type: Item.Type, body: Data, fields: String,
+                                            size: Int, page: Int) async throws -> (items: [Item], total: Int?, hasNext: Bool) {
+        let path = "issues/_search?fields=\(fields)&perPage=\(size)&page=\(page)"
+        let (data, response) = try await request(path, body: body)
+        guard let items = try? JSONDecoder().decode([Item].self, from: data) else {
+            throw DeskError("Не удалось прочитать ответ Трекера.")
         }
-        return Snapshot(issues: Array(issues.prefix(limit)), total: total, time: Date())
+        let total = response.value(forHTTPHeaderField: "X-Total-Count").flatMap(Int.init)
+        let pages = response.value(forHTTPHeaderField: "X-Total-Pages").flatMap(Int.init)
+        guard (total ?? 0) >= 0, (pages ?? 0) >= 0 else {
+            throw DeskError("Трекер вернул неверное количество задач или страниц.")
+        }
+        let hasNext = pages.map { page < $0 } ?? total.map { page * size < $0 } ?? (items.count == size)
+        return (items, total, hasNext)
+    }
+
+    func load(_ search: Search, limit: Int, request: IssueLoad = .refresh(pages: 1)) async throws -> Snapshot {
+        try await cards(limit: limit, request: request) { size, page in
+            try await issuePage(Issue.self, body: search.body, fields: Self.cardFields, size: size, page: page)
+        }
+    }
+
+    private func cards(limit: Int, request: IssueLoad,
+                       fetch: (Int, Int) async throws -> (items: [Issue], total: Int?, hasNext: Bool)) async throws -> Snapshot {
+        guard Self.limits.contains(limit) else { throw DeskError("Загружайте от 1 до 200 задач за раз.") }
+        var issues = [Issue]()
+        let pages: Int
+        let firstPage: Int
+        let size: Int
+        switch request {
+        case .more(let previous):
+            guard previous.hasNext else { return previous }
+            issues = previous.issues
+            pages = previous.loadedPages + 1
+            firstPage = pages
+            size = limit
+        case .refresh(let depth):
+            guard depth > 0, depth <= Int.max / limit else { throw DeskError("Неверное количество страниц.") }
+            pages = depth
+            firstPage = 1
+            // Batch refreshes without changing the offset of the next scroll request.
+            size = min(pages * limit, Self.limits.upperBound)
+        }
+
+        let target = pages * limit
+        var seen = Set(issues.map(\.id))
+        var page = firstPage
+        while true {
+            try Task.checkCancellation()
+            let result = try await fetch(size, page)
+            let remaining = target - (page - 1) * size
+            let previousCount = issues.count
+            for issue in result.items.prefix(remaining) where seen.insert(issue.id).inserted {
+                issues.append(issue)
+            }
+            if issues.count == previousCount && (!result.items.isEmpty || result.hasNext) {
+                throw DeskError("Трекер не вернул новые задачи. Обновите панель.")
+            }
+            if remaining <= size || !result.hasNext {
+                let hasNext = result.hasNext || result.items.count > remaining
+                let depth = hasNext ? pages : max(1, (issues.count - 1) / limit + 1)
+                return Snapshot(issues: issues, total: result.total, time: Date(), loadedPages: depth, hasNext: hasNext)
+            }
+            page += 1
+        }
+    }
+
+    // Tracker cannot search for arbitrary key fragments. Page through just the keys
+    // and summaries so the same substring rules work with every saved query format.
+    func searchTitles(_ search: Search) async throws -> [IssueTitle] {
+        let size = 500
+        var titles = [IssueTitle]()
+        var seen = Set<String>()
+        var page = 1
+        while true {
+            let result = try await issuePage(IssueTitle.self, body: search.body, fields: "summary", size: size, page: page)
+            let previousCount = titles.count
+            for title in result.items where seen.insert(title.key).inserted { titles.append(title) }
+            if !result.hasNext {
+                if let total = result.total, titles.count < total {
+                    throw DeskError("Трекер вернул неполный список задач. Обновите панель.")
+                }
+                return titles
+            }
+            guard titles.count > previousCount else {
+                throw DeskError("Трекер не вернул следующую страницу. Обновите панель.")
+            }
+            page += 1
+        }
+    }
+
+    func matchingCards(_ titles: [IssueTitle], text: String, limit: Int, request: IssueLoad) async throws -> Snapshot {
+        let matcher = IssueMatcher(text)
+        var keys = [String]()
+        for title in titles {
+            try Task.checkCancellation()
+            if matcher.matches(key: title.key, summary: title.summary) {
+                keys.append(title.key)
+            }
+        }
+        var snapshot = try await cards(limit: limit, request: request) { size, page in
+            let pageKeys = keys.dropFirst((page - 1) * size).prefix(size)
+            guard !pageKeys.isEmpty else { return ([], keys.count, false) }
+            let body = try JSONSerialization.data(withJSONObject: ["keys": Array(pageKeys)])
+            let result = try await issuePage(Issue.self, body: body, fields: Self.cardFields, size: pageKeys.count, page: 1)
+            // A keys request sorts by title. Restore the original column order.
+            let byKey = Dictionary(result.items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let issues = pageKeys.compactMap { byKey[$0] }
+            guard issues.count == pageKeys.count else {
+                throw DeskError("Список задач изменился. Обновите панель.")
+            }
+            return (issues, keys.count, page * size < keys.count)
+        }
+        snapshot.searchedCount = titles.count
+        return snapshot
     }
 }

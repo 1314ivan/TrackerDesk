@@ -19,6 +19,7 @@ import Foundation
 @MainActor private final class Server {
     enum Pages { case normal, overlap, repeated }
     var pages = Pages.normal
+    var total = 250
     var status = 200
     var user = 1
     var hold = false
@@ -43,17 +44,29 @@ import Foundation
         requests.append(request)
         let url = request.url!
         precondition(url.host == "api.tracker.yandex.net" && url.scheme == "https")
-        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil,
-                                       headerFields: ["X-Total-Count": "250"])!
+        let headers = url.lastPathComponent == "queues" ? ["X-Total-Pages": "2"] : ["X-Total-Count": String(total)]
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)!
         let body: Data
         if url.lastPathComponent == "myself" {
             body = try JSONSerialization.data(withJSONObject: ["trackerUid": user])
+        } else if url.lastPathComponent == "queues" {
+            precondition(request.httpMethod == "GET" && url.path == "/v3/queues")
+            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!
+            precondition(items.contains(URLQueryItem(name: "includeDeleted", value: "false")))
+            let page = items.first { $0.name == "page" }!.value!
+            let ops = ["key": "OPS", "name": "Operations"]
+            let demo = ["key": "DEMO", "name": "Демо"]
+            body = try JSONSerialization.data(withJSONObject: page == "1" ? [ops] : [ops, demo])
         } else {
             let items = URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!
             let page = Int(items.first { $0.name == "page" }!.value!)!
             let size = Int(items.first { $0.name == "perPage" }!.value!)!
             let start = pages == .repeated ? 0 : (page - 1) * size - (pages == .overlap && page > 1 ? 1 : 0)
-            let issues = (1...size).map { ["key": "DEMO-\(start + $0)", "summary": "Example"] }
+            let query = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+            let keys = query["keys"] as? [String]
+            let count = max(0, min(size, total - start))
+            let selected = keys.map { Array($0.reversed()) } ?? (0..<count).map { "DEMO-\(start + $0 + 1)" }
+            let issues = selected.map { ["key": $0, "summary": $0 == "DEMO-1222" ? "Указатель" : "Example"] }
             body = try JSONSerialization.data(withJSONObject: issues)
         }
         if hold {
@@ -80,6 +93,8 @@ import Foundation
         defer { try? FileManager.default.removeItem(at: root) }
         try await eraseAndRetry(root.appending(path: "erase"))
         try await pagination()
+        try await panelSearch(root.appending(path: "panel-search"))
+        try await queueSelection(root.appending(path: "queues"))
         try await storage(root.appending(path: "storage"))
         try await editing(root.appending(path: "editing"))
         try await access(root.appending(path: "access"))
@@ -167,15 +182,146 @@ import Foundation
             let start = server.requests.count
             let snapshot = try await api.load(query, limit: limit)
             precondition(snapshot.issues.count == limit)
-            precondition(server.requests.count - start == (limit + 49) / 50)
+            precondition(server.requests.count - start == 1 && snapshot.hasNext)
         }
+        let first = try await api.load(query, limit: 100)
+        let second = try await api.load(query, limit: 100, request: .more(first))
+        precondition(second.issues.count == 200 && second.issues.first?.id == "DEMO-1" && second.hasNext)
+        let last = try await api.load(query, limit: 100, request: .more(second))
+        precondition(last.loadedPages == 3 && !last.hasNext && last.issues.last?.key == "DEMO-250" && last.issues.count == 250)
+        let finished = server.requests.count
+        _ = try await api.load(query, limit: 100, request: .more(last))
+        precondition(server.requests.count == finished)
+        server.total = 75
+        let shrunk = try await api.load(query, limit: 100, request: .refresh(pages: last.loadedPages))
+        precondition(shrunk.loadedPages == 1 && shrunk.issues.count == 75 && !shrunk.hasNext)
+        server.total = 1222
+        let titles = try await api.searchTitles(query)
+        precondition(titles.count == 1222)
+        let rare = try await api.matchingCards(titles, text: "ука", limit: 50, request: .refresh(pages: 1))
+        precondition(rare.total == 1 && rare.issues.first?.key == "DEMO-1222" && rare.searchedCount == 1222)
+        let matches = try await api.matchingCards(titles, text: "demo", limit: 50, request: .refresh(pages: 1))
+        let many = try await api.matchingCards(titles, text: "demo", limit: 50, request: .more(matches))
+        precondition(many.issues.first?.id == "DEMO-1" && many.issues.last?.id == "DEMO-100" && many.hasNext)
+        let refreshed = try await api.load(query, limit: 75, request: .refresh(pages: 3))
+        precondition(refreshed.issues.count == 225 && refreshed.hasNext)
+        let more = try await api.load(query, limit: 75, request: .more(refreshed))
+        precondition(more.issues.count == 300 && more.issues[225].id == "DEMO-226")
         server.pages = .overlap
-        let full = try await api.load(query, limit: 100)
-        precondition(Set(full.issues.map(\.key)).count == 100)
+        let overlap = try await api.load(query, limit: 100, request: .more(first))
+        precondition(overlap.issues.count == 199 && overlap.issues[100].key == "DEMO-101")
+        let unique = try await api.searchTitles(query)
+        precondition(unique.count == 1222 && Set(unique.map(\.key)).count == unique.count)
         server.pages = .repeated
         let start = server.requests.count
-        let partial = try await api.load(query, limit: 100)
-        precondition(partial.issues.count == 50 && server.requests.count - start == 2)
+        do {
+            _ = try await api.searchTitles(query)
+            preconditionFailure("Accepted repeated pages")
+        } catch is DeskError {}
+        precondition(server.requests.count - start == 2)
+    }
+
+    private static func panelSearch(_ folder: URL) async throws {
+        let server = Server()
+        let vault = TestVault()
+        vault.account = account
+        let desk = Desk(folder: folder, vault: vault, client: server.client)
+        await desk.restoreConnection()
+        let group = UUID()
+        let first = Column(group: group, name: "First", source: "Queue: DEMO")
+        let second = Column(group: group, name: "Second", source: "status=open")
+        let separate = Column(group: UUID(), name: "Separate", source: "12")
+        desk.change { $0.columns = [first, second, separate] }
+        try await until { desk.feeds.count == 3 && desk.feeds.values.allSatisfy { $0.snapshot != nil } }
+        let initial = server.searches.count
+        desk.refresh(group: group)
+        try await until { desk.feeds.values.allSatisfy { !$0.loading } }
+        precondition(server.searches.count == initial + 2)
+        server.status = 500
+        desk.loadMore(first.id, after: 1)
+        try await until { desk.feeds[first.id]?.error != nil }
+        precondition(desk.feeds[first.id]?.snapshot?.issues.count == 50)
+        server.status = 200
+        let beforeMore = server.searches.count
+        desk.loadMore(first.id, after: 1)
+        desk.loadMore(first.id, after: 1)
+        try await until { desk.feeds[first.id]?.snapshot?.loadedPages == 2 }
+        desk.loadMore(first.id, after: 1)
+        precondition(server.searches.count == beforeMore + 1 && desk.feeds[first.id]?.error == nil)
+        precondition(desk.feeds[first.id]?.snapshot?.issues.count == 100 && desk.feeds[second.id]?.snapshot?.loadedPages == 1)
+        desk.refresh(group: group)
+        try await until { desk.feeds.values.allSatisfy { !$0.loading } }
+        precondition(desk.feeds[first.id]?.snapshot?.issues.count == 100)
+
+        server.hold = true
+        desk.loadMore(first.id, after: 2)
+        try await until { server.waiting != nil }
+        desk.search("no match", in: group)
+        server.release()
+        desk.search("demo-250", in: group)
+        try await until { desk.feeds.values.allSatisfy { !$0.loading } }
+        for col in [first, second] {
+            let result = desk.feeds[col.id]?.snapshot
+            precondition(result?.loadedPages == 1 && result?.issues.map(\.id) == ["DEMO-250"])
+        }
+        precondition(desk.feeds[separate.id]?.snapshot?.issues.count == 50)
+        let before = server.searches.count
+        desk.search("missing", in: group)
+        try await until { desk.feeds.values.allSatisfy { !$0.loading } }
+        precondition(server.searches.count == before && desk.feeds[first.id]?.snapshot?.total == 0)
+        desk.search("", in: group)
+        precondition(desk.feeds[first.id]?.snapshot?.loadedPages == 2 && desk.feeds[first.id]?.titles == nil)
+
+        server.hold = true
+        desk.search("example", in: separate.group)
+        try await until { server.waiting != nil }
+        desk.search("", in: separate.group)
+        server.release()
+        await Task.yield()
+        precondition(desk.feeds[separate.id]?.snapshot?.searchedCount == nil)
+        print("Panel search, shared refresh, remote pages and cancellation OK")
+    }
+
+    private static func queueSelection(_ folder: URL) async throws {
+        let server = Server()
+        let vault = TestVault()
+        vault.account = account
+        let desk = Desk(folder: folder, vault: vault, client: server.client)
+        await desk.restoreConnection()
+        let queues = try await desk.availableQueues()
+        precondition(queues.map(\.key) == ["DEMO", "OPS"] && queues.first?.name == "Демо")
+        precondition(server.requests.count == 2 && server.searches.isEmpty)
+
+        var column = Column(group: UUID(), name: "Test", source: "", queueKey: "DEMO")
+        desk.checkQuery(column)
+        try await until { !desk.testing }
+        let preview = server.searches.last!.httpBody
+        desk.change { $0.columns = [column] }
+        try await until { desk.feeds[column.id]?.snapshot != nil }
+        precondition(server.searches.last?.httpBody == preview)
+
+        column.queueKey = "OPS"
+        try desk.save(column, creating: false)
+        precondition(desk.feeds[column.id]?.snapshot == nil)
+        try await until { desk.feeds[column.id]?.snapshot != nil }
+        let query = try JSONDecoder().decode([String: String].self, from: server.searches.last!.httpBody!)
+        precondition(query["query"] == #"Queue: OPS "Sort by": Updated DESC"#)
+        let saved = try SettingsStore(folder: folder).read()
+        precondition(saved?.columns == [column])
+
+        server.status = 403
+        var other = column
+        other.queueKey = "DEMO"
+        desk.checkQuery(other)
+        try await until { !desk.testing }
+        precondition(desk.feeds[column.id]?.snapshot != nil && !desk.previewMessage.isEmpty)
+        server.status = 401
+        do {
+            _ = try await desk.availableQueues()
+            preconditionFailure("Accepted an unauthorized queue list")
+        } catch AccessError.unauthorized {}
+        precondition(desk.accessExpired && desk.feeds.isEmpty)
+        print("Queue pagination, preview, persistence, refresh and access OK")
     }
 
     private static func storage(_ folder: URL) async throws {

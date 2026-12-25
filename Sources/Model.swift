@@ -98,6 +98,7 @@ struct Column: Codable, Identifiable, Equatable {
     var group: UUID
     var name: String
     var source: String
+    var queueKey: String?
     var tint: Tint = .blue
     var fields: Set<Field> = [.key, .title, .priority, .deadline]
     var limit = 50
@@ -105,6 +106,10 @@ struct Column: Codable, Identifiable, Equatable {
     var width = 300.0
     var hidden = false
     var sizingKey: String { "\(id):\(width)" }
+
+    func search() throws -> Search {
+        try Search(source, queueKey: queueKey)
+    }
 
     static func initial() -> [Column] {
         let group = UUID()
@@ -149,25 +154,22 @@ struct Preferences: Codable {
                   col.interval == 0 || Self.intervals.contains(col.interval) else {
                 throw DeskError("Недопустимые параметры колонки.")
             }
-            columns[index].source = try Search.normalizedSource(col.source)
+            columns[index].source = try Search.normalizedSource(col.source, queueKey: col.queueKey)
         }
     }
 }
 
 extension Snapshot {
     func issues(matching text: String) -> [Issue] {
-        let terms = text.split(whereSeparator: \.isWhitespace).map(String.init)
-        guard !terms.isEmpty else { return issues }
-        return issues.filter { issue in
-            terms.allSatisfy { term in
-                issue.key.localizedStandardContains(term) || issue.summary.localizedStandardContains(term)
-            }
-        }
+        let matcher = IssueMatcher(text)
+        return issues.filter { matcher.matches(key: $0.key, summary: $0.summary) }
     }
 }
 
 struct Feed {
     var snapshot: Snapshot?
+    var unfiltered: Snapshot?
+    var titles: [IssueTitle]?
     var loading = false
     var error: String?
     var lastAttempt: Date?
@@ -176,6 +178,7 @@ struct Feed {
 @MainActor final class Desk: ObservableObject {
     @Published private(set) var prefs = Preferences()
     @Published private(set) var feeds = [UUID: Feed]()
+    @Published private(set) var searchTexts = [UUID: String]()
     @Published private(set) var connection: Connection?
     @Published private(set) var readingCredentials = false
     @Published private(set) var credentialError: String?
@@ -245,7 +248,7 @@ struct Feed {
         guard !recoveryNeeded else { return }
         let defaultSources = Set(Column.initial().map(\.source))
         guard newSettings || (account != nil && prefs.owner == nil &&
-                              prefs.columns.allSatisfy { defaultSources.contains($0.source) }) else { return }
+                              prefs.columns.allSatisfy { $0.queueKey == nil && defaultSources.contains($0.source) }) else { return }
         var next = prefs
         next.owner = account?.scope
         do {
@@ -370,6 +373,7 @@ struct Feed {
         for job in jobs.values { job.cancel() }
         jobs.removeAll()
         feeds.removeAll()
+        searchTexts.removeAll()
     }
 
     private func expireAccess() {
@@ -384,6 +388,21 @@ struct Feed {
         previewMessage = ""
     }
 
+    func availableQueues() async throws -> [TrackerQueue] {
+        guard canSearch, let connection else {
+            throw DeskError("Сначала настройте подключение и подтвердите колонки.")
+        }
+        do {
+            let queues = try await client(connection).queues()
+            guard canSearch, self.connection?.scope == connection.scope else { throw CancellationError() }
+            return queues
+        } catch AccessError.unauthorized {
+            if !Task.isCancelled, self.connection?.scope == connection.scope,
+               self.connection?.token == connection.token { expireAccess() }
+            throw AccessError.unauthorized
+        }
+    }
+
     func checkQuery(_ column: Column) {
         cancelPreview()
         guard canSearch, let connection else {
@@ -393,7 +412,7 @@ struct Feed {
         testing = true
         preview = Task {
             do {
-                let query = try Search(column.source)
+                let query = try column.search()
                 let sample = try await client(connection).load(query, limit: 3)
                 try Task.checkCancellation()
                 let keys = sample.issues.map(\.key).joined(separator: ", ")
@@ -402,7 +421,7 @@ struct Feed {
                 guard !Task.isCancelled else { return }
                 if let access = error as? AccessError {
                     if access == .unauthorized { expireAccess() }
-                    else { deny(source: column.source, error: access) }
+                    else { deny(column, error: access) }
                 }
                 previewMessage = error.localizedDescription
             }
@@ -411,9 +430,9 @@ struct Feed {
         }
     }
 
-    private func deny(source: String, error: AccessError) {
-        let normalized = (try? Search.normalizedSource(source)) ?? source
-        for col in prefs.columns where col.source == normalized {
+    private func deny(_ column: Column, error: AccessError) {
+        let normalized = try? Search.normalizedSource(column.source, queueKey: column.queueKey)
+        for col in prefs.columns where col.source == normalized && col.queueKey == column.queueKey {
             jobs.removeValue(forKey: col.id)?.cancel()
             feeds[col.id] = Feed(error: error.localizedDescription, lastAttempt: Date())
         }
@@ -429,11 +448,14 @@ struct Feed {
         catch { throw DeskError("Настройки не сохранены. Проверьте права на папку и место на диске.") }
         for col in prefs.columns {
             let updated = next.columns.first { $0.id == col.id }
-            if col.source != updated?.source || col.limit != updated?.limit || updated?.hidden == true {
+            if col.group != updated?.group || col.source != updated?.source || col.queueKey != updated?.queueKey ||
+                col.limit != updated?.limit || updated?.hidden == true {
                 jobs.removeValue(forKey: col.id)?.cancel()
                 feeds[col.id] = nil
             }
         }
+        let groups = Set(next.columns.filter { !$0.hidden }.map(\.group))
+        searchTexts = searchTexts.filter { groups.contains($0.key) }
         prefs = next
         warning = nil
         layout()
@@ -451,8 +473,7 @@ struct Feed {
         var next = prefs
         var edited = column
         edited.name = edited.name.trimmed
-        edited.source = try Search.normalizedSource(edited.source)
-        _ = try Search(edited.source)
+        _ = try edited.search()
         if let index = next.columns.firstIndex(where: { $0.id == edited.id }) {
             guard !creating else { throw DeskError("Колонка уже существует.") }
             edited.hidden = next.columns[index].hidden
@@ -474,31 +495,97 @@ struct Feed {
         try commit(next)
     }
 
-    func refresh(_ id: UUID? = nil, dueOnly: Bool = false) {
-        guard canSearch, let connection else { return }
+    func search(_ text: String, in group: UUID) {
+        let previous = searchTexts[group] ?? ""
+        searchTexts[group] = text
+        guard text.trimmed != previous.trimmed, canSearch else { return }
+        for col in prefs.columns where col.group == group && !col.hidden {
+            jobs.removeValue(forKey: col.id)?.cancel()
+            var feed = feeds[col.id] ?? Feed()
+            if previous.trimmed.isEmpty { feed.unfiltered = feed.snapshot }
+            if text.trimmed.isEmpty {
+                feeds[col.id] = Feed(snapshot: feed.unfiltered, lastAttempt: feed.unfiltered?.time)
+                refresh(col.id, dueOnly: true)
+                continue
+            }
+            feed.snapshot = nil
+            feed.error = nil
+            feed.loading = false
+            if let original = feed.unfiltered, !original.hasNext, original.total == nil || original.total == original.issues.count {
+                let matches = original.issues(matching: text)
+                feed.snapshot = Snapshot(issues: matches, total: matches.count, time: original.time,
+                                         searchedCount: original.issues.count)
+                feeds[col.id] = feed
+            } else {
+                feeds[col.id] = feed
+                load(col, request: .refresh(pages: 1), debounce: true)
+            }
+        }
+    }
+
+    func loadMore(_ id: UUID, after page: Int) {
+        guard let col = prefs.columns.first(where: { $0.id == id && !$0.hidden }),
+              let snapshot = feeds[id]?.snapshot, snapshot.loadedPages == page, snapshot.hasNext,
+              jobs[id] == nil else { return }
+        load(col, request: .more(snapshot))
+    }
+
+    func refresh(_ id: UUID? = nil, group: UUID? = nil, dueOnly: Bool = false) {
+        guard canSearch else { return }
         for col in prefs.columns where !col.hidden && (id == nil || id == col.id) && jobs[col.id] == nil {
+            if let group, col.group != group { continue }
             let interval = col.interval == 0 ? prefs.interval : col.interval
             if dueOnly, let last = feeds[col.id]?.lastAttempt, Date().timeIntervalSince(last) < Double(interval) { continue }
-            feeds[col.id, default: Feed()].loading = true
-            feeds[col.id]?.lastAttempt = Date()
-            jobs[col.id] = Task {
-                do {
-                    let result = try await client(connection).load(Search(col.source), limit: col.limit)
-                    try Task.checkCancellation()
-                    feeds[col.id]?.snapshot = result
-                    feeds[col.id]?.error = nil
-                } catch {
-                    if Task.isCancelled { return }
-                    if let access = error as? AccessError {
-                        if access == .unauthorized { expireAccess() }
-                        else { deny(source: col.source, error: access) }
-                        return
+            feeds[col.id]?.unfiltered = nil
+            load(col, request: .refresh(pages: feeds[col.id]?.snapshot?.loadedPages ?? 1))
+        }
+    }
+
+    private func load(_ col: Column, request: IssueLoad, debounce: Bool = false) {
+        guard canSearch, let connection else { return }
+        let text = searchTexts[col.group]?.trimmed ?? ""
+        let id = col.id
+        let cachedTitles: [IssueTitle]?
+        switch request {
+        case .more: cachedTitles = feeds[id]?.titles
+        case .refresh: cachedTitles = debounce ? feeds[id]?.titles : nil
+        }
+        feeds[id, default: Feed()].loading = true
+        feeds[id]?.lastAttempt = Date()
+        jobs[id] = Task {
+            do {
+                if debounce { try await Task.sleep(for: .milliseconds(350)) }
+                let api = client(connection)
+                let result: Snapshot
+                if text.isEmpty {
+                    result = try await api.load(col.search(), limit: col.limit, request: request)
+                } else {
+                    let titles: [IssueTitle]
+                    if let cachedTitles {
+                        titles = cachedTitles
+                    } else {
+                        titles = try await api.searchTitles(col.search())
+                        try Task.checkCancellation()
                     }
-                    feeds[col.id]?.error = error.localizedDescription
+                    result = try await api.matchingCards(titles, text: text, limit: col.limit, request: request)
+                    try Task.checkCancellation()
+                    feeds[id]?.titles = titles
                 }
-                feeds[col.id]?.loading = false
-                jobs[col.id] = nil
+                try Task.checkCancellation()
+                feeds[id]?.snapshot = result
+                feeds[id]?.error = nil
+            } catch {
+                if Task.isCancelled { return }
+                if let access = error as? AccessError {
+                    if access == .unauthorized { expireAccess() }
+                    else { deny(col, error: access) }
+                    return
+                }
+                feeds[id]?.error = error.localizedDescription
             }
+            feeds[id]?.loading = false
+            feeds[id]?.lastAttempt = Date()
+            jobs[id] = nil
         }
     }
 }

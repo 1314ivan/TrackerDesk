@@ -38,3 +38,6 @@ settings.json
 settings-*.backup
 /tasks/trackerdesk-audit.md
 /tasks/trackerdesk-plan.md
+
+# Keep the project instructions available to agents in other clones.
+!/AGENTS.md

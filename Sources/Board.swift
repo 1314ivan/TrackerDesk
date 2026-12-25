@@ -136,48 +136,11 @@ private struct Lane: View {
     let column: Column
     let mergedHeader: Bool
     let showControls: Bool
-    @LocalState private var searchText = ""
-    @FocusState private var searchFocused: Bool
     var glass: Bool { desk.prefs.useGlass }
     var feed: Feed { desk.feeds[column.id] ?? Feed() }
 
-    private func searchField(matchCount: Int) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass").accessibilityHidden(true)
-            TextField("Ключ или название", text: $searchText)
-                .textFieldStyle(.plain)
-                .accessibilityLabel("Поиск в колонке «\(column.name)»")
-                .focused($searchFocused)
-                .onExitCommand {
-                    searchText = ""
-                    searchFocused = false
-                }
-            if !searchText.trimmed.isEmpty, let snapshot = feed.snapshot {
-                Text("\(matchCount) из \(snapshot.issues.count)")
-                    .font(.caption.monospacedDigit()).fixedSize()
-            }
-            if !searchText.isEmpty {
-                Button {
-                    searchText = ""
-                    searchFocused = true
-                } label: {
-                    Image(systemName: "xmark.circle.fill").frame(width: 20, height: 24)
-                }.buttonStyle(.plain).help("Очистить поиск").accessibilityLabel("Очистить поиск")
-            }
-        }
-        .font(.system(size: 12))
-        .padding(.leading, 9).padding(.trailing, 4).frame(height: 27)
-        .background(.primary.opacity(glass ? 0.12 : 0.07), in: RoundedRectangle(cornerRadius: 8))
-        .overlay {
-            RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(glass ? Color.white.opacity(0.7) : Color.accentColor, lineWidth: searchFocused ? 1 : 0)
-                .allowsHitTesting(false)
-        }
-        .padding(.horizontal, glass ? 8 : 2)
-    }
-
     var body: some View {
-        let issues = feed.snapshot?.issues(matching: searchText) ?? []
+        let issues = feed.snapshot?.issues ?? []
         VStack(spacing: glass ? 2 : 8) {
             if !mergedHeader {
                 HStack(spacing: 6) {
@@ -187,7 +150,6 @@ private struct Lane: View {
                         .opacity(showControls ? 1 : 0).allowsHitTesting(showControls)
                 }.padding(.horizontal, glass ? 9 : 5)
             }
-            searchField(matchCount: issues.count)
             if let error = feed.error {
                 Text(error).font(.caption).foregroundStyle(glass ? Color.white : Color.orange)
                     .lineLimit(3).help(error).padding(.horizontal, 8)
@@ -201,8 +163,20 @@ private struct Lane: View {
                             }
                             Card(issue: issue, column: column, glass: glass)
                         }
+                        if let snapshot = feed.snapshot, snapshot.hasNext {
+                            if feed.loading {
+                                ProgressView().controlSize(.small).padding(.vertical, 8)
+                            } else if feed.error != nil {
+                                Button("Повторить загрузку") {
+                                    desk.loadMore(column.id, after: snapshot.loadedPages)
+                                }
+                            } else {
+                                Color.clear.frame(height: 1)
+                                    .onAppear { desk.loadMore(column.id, after: snapshot.loadedPages) }
+                            }
+                        }
                     }.padding(.horizontal, 2).padding(.bottom, 4)
-                }.id(searchText)
+                }.id(desk.searchTexts[column.group])
                 .mask {
                     if glass {
                         VStack(spacing: 0) {
@@ -211,7 +185,7 @@ private struct Lane: View {
                         }
                     } else { Color.black }
                 }
-            } else if let snapshot = feed.snapshot, !snapshot.issues.isEmpty {
+            } else if feed.snapshot?.searchedCount != nil {
                 VStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").font(.title2)
                     Text("Совпадений нет")
@@ -222,21 +196,25 @@ private struct Lane: View {
                     Text(feed.loading ? "Загрузка…" : (feed.error == nil ? "Нет задач" : "Нет данных"))
                 }.foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            HStack(spacing: 4) {
-                if let snapshot = feed.snapshot {
+            if let snapshot = feed.snapshot {
+                HStack(spacing: 3) {
                     Image(systemName: "clock")
-                    Text(snapshot.time, format: .dateTime.day().month(.abbreviated).hour().minute())
-                    if let total = snapshot.total, total > snapshot.issues.count {
-                        Text(" · \(snapshot.issues.count) из \(total)")
+                    Text(snapshot.time, format: .dateTime.hour().minute())
+                        .help(snapshot.time.formatted())
+                    Spacer(minLength: 1)
+                    if let total = snapshot.total, snapshot.hasNext {
+                        Text("\(issues.count) из \(total)")
+                    } else if let count = snapshot.searchedCount {
+                        Text("\(issues.count) из \(count)")
+                    } else {
+                        Text("Загружено · \(issues.count)")
                     }
                 }
-                Spacer()
-                ActionIcon(icon: "arrow.clockwise", label: "Обновить колонку") { desk.refresh(column.id) }
-                    .opacity(showControls ? 1 : 0).allowsHitTesting(showControls)
-            }.font(.system(size: 11)).foregroundStyle(glass ? Color.white.opacity(0.78) : Color.secondary)
-                .padding(.leading, glass ? 10 : 5).padding(.trailing, glass ? 4 : 0)
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(glass ? Color.white.opacity(0.78) : Color.secondary)
+                .padding(.horizontal, glass ? 10 : 5).frame(height: 26)
+            }
         }
-        .onChange(of: column.source) { searchText = "" }
     }
 }
 
@@ -273,11 +251,46 @@ struct Board: View {
     @Environment(\.accessibilityReduceMotion) var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) var voiceOver
     @LocalState private var hovering = false
+    @FocusState private var searchFocused: Bool
+
+    private var searchText: Binding<String> {
+        Binding(get: { desk.searchTexts[group] ?? "" }, set: { desk.search($0, in: group) })
+    }
 
     private var columns: [Column] { desk.prefs.columns.filter { $0.group == group && !$0.hidden } }
     private var glass: Bool { desk.prefs.useGlass }
     private var showControls: Bool { !glass || hovering || voiceOver }
     private var single: Column? { glass && columns.count == 1 && desk.canSearch ? columns.first : nil }
+
+    private var searchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").accessibilityHidden(true)
+            TextField("Ключ или название", text: searchText)
+                .textFieldStyle(.plain)
+                .accessibilityLabel("Поиск по всем колонкам панели")
+                .focused($searchFocused)
+                .onExitCommand {
+                    searchText.wrappedValue = ""
+                    searchFocused = false
+                }
+            if !searchText.wrappedValue.isEmpty {
+                Button {
+                    searchText.wrappedValue = ""
+                    searchFocused = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill").frame(width: 20, height: 24)
+                }.buttonStyle(.plain).help("Очистить поиск").accessibilityLabel("Очистить поиск")
+            }
+        }
+        .font(.system(size: 12))
+        .padding(.leading, 9).padding(.trailing, 4).frame(height: 27)
+        .background(.primary.opacity(glass ? 0.12 : 0.07), in: RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(glass ? Color.white.opacity(0.7) : Color.accentColor, lineWidth: searchFocused ? 1 : 0)
+                .allowsHitTesting(false)
+        }
+    }
 
     private var header: some View {
         HStack(spacing: 2) {
@@ -346,13 +359,23 @@ struct Board: View {
                     Button("Настроить доступ") { desk.edit(nil) }.buttonStyle(.borderedProminent)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
+                HStack(spacing: 6) {
+                    searchField
+                    ActionIcon(icon: "arrow.clockwise", label: "Обновить все колонки панели") {
+                        desk.refresh(group: group)
+                    }
+                }
+                .padding(.horizontal, glass ? 17 : 15)
+                .padding(.top, glass ? 3 : 9)
+                .padding(.bottom, glass ? 4 : 0)
                 GeometryReader { geo in
                     let total = columns.reduce(0.0) { $0 + $1.width }
                     let usable = geo.size.width - CGFloat(max(0, columns.count - 1)) * 14
                     ScrollView(.horizontal) {
                         HStack(spacing: 14) {
                             ForEach(columns) { col in
-                                Lane(desk: desk, column: col, mergedHeader: single != nil, showControls: showControls)
+                                Lane(desk: desk, column: col, mergedHeader: single != nil,
+                                     showControls: showControls)
                                     .frame(width: max(230, usable * col.width / max(1, total)))
                             }
                         }.frame(height: geo.size.height)

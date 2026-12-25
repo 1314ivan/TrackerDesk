@@ -2,23 +2,6 @@ import SwiftUI
 import AppKit
 import ServiceManagement
 
-final class Panel: NSPanel {
-    override var canBecomeKey: Bool { true }
-    var pinned = false
-    var sizing = ""
-    var desktop: NSWindow.Level {
-        .init(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
-    }
-    override func becomeKey() {
-        super.becomeKey()
-        level = pinned ? .floating : .normal
-    }
-    override func resignKey() {
-        super.resignKey()
-        level = pinned ? .floating : desktop
-    }
-}
-
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let desk = Desk()
     private var panels = [UUID: Panel]()
@@ -117,7 +100,7 @@ final class Panel: NSPanel {
             }
             panel.pinned = desk.prefs.floating
             panel.level = panel.pinned ? .floating : (panel.isKeyWindow ? .normal : panel.desktop)
-            panel.collectionBehavior = desk.prefs.spaces ? [.canJoinAllSpaces, .stationary, .ignoresCycle] : [.stationary, .ignoresCycle]
+            panel.collectionBehavior = Panel.behavior(allSpaces: desk.prefs.spaces)
             panel.hasShadow = !desk.prefs.useGlass
             switch desk.prefs.useGlass ? "Тёмная" : desk.prefs.theme {
             case "Светлая": panel.appearance = NSAppearance(named: .aqua)
@@ -134,12 +117,13 @@ final class Panel: NSPanel {
     }
 
     @objc func show() {
+        // The key window can still be on the previous display when the menu is clicked.
+        let pointer = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { NSMouseInRect(pointer, $0.frame, false) } ?? NSScreen.main
+        let primary = panels.values.first(where: { $0.isKeyWindow }) ?? panels.values.first
+        for panel in panels.values { panel.reveal(on: screen) }
         NSApp.activate()
-        for panel in panels.values {
-            panel.level = panel.pinned ? .floating : .normal
-            panel.orderFrontRegardless()
-        }
-        panels.values.first?.makeKey()
+        primary?.makeKeyAndOrderFront(nil)
     }
     func applicationDidResignActive(_ notification: Notification) {
         for panel in panels.values where !panel.pinned { panel.level = panel.desktop }

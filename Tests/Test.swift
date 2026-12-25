@@ -1,5 +1,22 @@
-import Foundation
+import AppKit
 @main struct Tests {
+    @MainActor static func checkPanelPlacement() {
+        let main = NSRect(x: 0, y: 60, width: 1400, height: 900)
+        let left = NSRect(x: -1000, y: -120, width: 1000, height: 700)
+        let panel = NSRect(x: 500, y: 260, width: 400, height: 500)
+        precondition(Panel.placement(of: panel, from: main, to: main) == panel)
+        let moved = Panel.placement(of: panel, from: main, to: left)
+        precondition(moved == NSRect(x: -700, y: -20, width: 400, height: 500))
+        precondition(Panel.placement(of: moved, from: left, to: main) == panel)
+        precondition(Panel.placement(of: main, from: main, to: left) == left)
+        precondition(main.contains(Panel.placement(of: moved, from: nil, to: main)))
+        let local = Panel.behavior(allSpaces: false)
+        let global = Panel.behavior(allSpaces: true)
+        precondition(local.contains(.moveToActiveSpace) && !local.contains(.canJoinAllSpaces))
+        precondition(global.contains(.canJoinAllSpaces) && !global.contains(.moveToActiveSpace))
+        print("Panel placement and Spaces OK")
+    }
+
     static func checkColumnSearch() throws {
         let json = """
         [
@@ -18,6 +35,32 @@ import Foundation
         print("Column search OK")
     }
 
+    static func checkQueueQueries() throws {
+        func body(_ source: String) throws -> [String: Any] {
+            let search = try Search(source, queueKey: "DEMO")
+            return try JSONSerialization.jsonObject(with: search.body) as! [String: Any]
+        }
+        let all = try body("  ")
+        precondition(all["query"] as? String == #"Queue: DEMO "Sort by": Updated DESC"#)
+        let text = try body(#"Status: open OR Assignee: me() "Sort by": Priority DESC"#)
+        precondition(text["query"] as? String == #"Queue: DEMO AND (Status: open OR Assignee: me()) "Sort by": Priority DESC"#)
+        let link = try body("?_q=Status%3A+open")
+        precondition(link["query"] as? String == "Queue: DEMO AND (Status: open)")
+        let fields = try body("?queue=OPS&queue=DEMO&status=open&_o=updated+ASC")
+        precondition(fields["filter"] as? [String: [String]] == ["queue": ["DEMO"], "status": ["open"]])
+        precondition(fields["order"] as? String == "+updatedAt")
+        let json = try body(#"{"query2":{"status":{"$eq":"open"}}}"#)
+        let query = json["query2"] as! [String: [[String: [String: String]]]]
+        precondition(query["$and"] == [["queue": ["$eq": "DEMO"]], ["status": ["$eq": "open"]]])
+        let saved = try body("42")
+        let conditions = (saved["query2"] as! [String: [[String: Any]]])["$and"]!
+        precondition(conditions.first?["queue"] as? [String: String] == ["$eq": "DEMO"])
+        precondition(conditions.last?["$include"] as? [String: [String: Int]] == ["include.id": ["$eq": 42]])
+        precondition((try? body("queue=OPS")) == nil)
+        precondition((try? Search("", queueKey: "DEMO OR Queue: OPS")) == nil)
+        print("Queue selection, text, URL, JSON and saved filter OK")
+    }
+
     static func checkAppearance() throws {
         var old = Preferences()
         old.interval = 120
@@ -34,8 +77,10 @@ import Foundation
     }
 
     static func main() async throws {
+        checkPanelPlacement()
         try checkAppearance()
         try checkColumnSearch()
+        try checkQueueQueries()
         func check(_ input: String, _ key: String, _ value: String) throws {
             let object = try JSONSerialization.jsonObject(with: Search(input).body) as! [String: Any]
             precondition(String(describing: object[key]!) == value)
