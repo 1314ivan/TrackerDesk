@@ -24,7 +24,12 @@ import Foundation
     var user = 1
     var hold = false
     var waiting: CheckedContinuation<Void, Never>?
+    var boardColumns: [[String: Any]] = [
+        ["id": 9, "name": "New", "statuses": [["key":"open"], ["key":"new"]]],
+        ["id": 2, "name": "Review", "statuses": [["key":"inReview"]]]
+    ]
     var requests = [URLRequest]()
+    var columnChecks: Int { requests.filter { $0.url?.lastPathComponent == "columns" }.count }
     var searches: [URLRequest] { requests.filter { $0.httpMethod == "POST" } }
     private let schedule = RequestSchedule(spacing: .zero)
 
@@ -49,6 +54,9 @@ import Foundation
         let body: Data
         if url.lastPathComponent == "myself" {
             body = try JSONSerialization.data(withJSONObject: ["trackerUid": user])
+        } else if url.lastPathComponent == "columns" {
+            precondition(request.httpMethod == "GET")
+            body = try JSONSerialization.data(withJSONObject: boardColumns)
         } else if url.lastPathComponent == "queues" {
             precondition(request.httpMethod == "GET" && url.path == "/v3/queues")
             let items = URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!
@@ -80,12 +88,12 @@ import Foundation
 @MainActor enum Regression {
     private static let account = Connection(org: "DEMO", token: "dummy", userID: "tracker-1")
 
-    private static func until(_ ready: () -> Bool) async throws {
+    private static func until(line: Int = #line, _ ready: () -> Bool) async throws {
         for _ in 0..<500 {
             if ready() { return }
             try await Task.sleep(for: .milliseconds(10))
         }
-        throw DeskError("Test timed out")
+        throw DeskError("Test timed out at line \(line)")
     }
 
     static func run() async throws {
@@ -93,6 +101,8 @@ import Foundation
         defer { try? FileManager.default.removeItem(at: root) }
         try await eraseAndRetry(root.appending(path: "erase"))
         try await pagination()
+        try await boardGroups(root.appending(path: "groups"))
+        try await boardSync(root.appending(path: "sync"))
         try await panelSearch(root.appending(path: "panel-search"))
         try await queueSelection(root.appending(path: "queues"))
         try await storage(root.appending(path: "storage"))
@@ -103,6 +113,166 @@ import Foundation
         try await cancellation(root.appending(path: "cancellation"))
         print("Storage, access, account changes, cancellation, editor and pagination OK")
     }
+
+    private static func boardGroups(_ folder: URL) async throws {
+        let api = Tracker(connection: account, schedule: RequestSchedule(spacing: .zero)) { request in
+            let url = request.url!
+            precondition(request.httpMethod == "GET")
+            let data: Data
+            switch url.path {
+            case "/v3/boards/_paginate":
+                let end = url.query?.contains("&id=100") == true
+                let range = end ? 101...101 : 1...100
+                data = try JSONSerialization.data(withJSONObject: range.map { ["name": "Demo \($0)", "id": $0] })
+            case "/v3/boards/101/columns":
+                data = Data("""
+                [{"id":9,"name":"New","statuses":[{"key":"open"},{"key":"new"}]},
+                 {"id":2,"name":"Review","statuses":[{"key":"inReview"}]}]
+                """.utf8)
+            default: preconditionFailure("Unexpected board request")
+            }
+            return (data, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        let boards = try await api.boards()
+        let board = boards.first { $0.matches("https://tracker.yandex.ru/agile/board/101?view=demo") }!
+        precondition(boards.count == 101 && board.matches("101") && board.matches("demo 10"))
+        precondition(!board.matches("https://example.org/agile/board/101"))
+        let columns = try await api.boardColumns(board.id)
+        precondition(columns.map(\.id) == [9, 2])
+        let server = Server()
+        server.total = 3
+        let vault = TestVault()
+        vault.account = account
+        let desk = Desk(folder: folder, vault: vault, client: server.client)
+        await desk.restoreConnection()
+        let original = desk.prefs.columns
+        let window = original[0].group
+        precondition(desk.prefs.visibleRows(in: window).map(\.id) == [window])
+        let placement = RowPlacement(anchor: window)
+        try desk.saveBoard(board, columns: columns, placement: placement)
+        let rows = desk.prefs.visibleRows(in: window)
+        precondition(rows.count == 2 && rows[0].id == window)
+        let row = rows[1]
+        let members = row.members(desk.prefs)
+        let body = try JSONSerialization.jsonObject(with: members[0].search().body) as! [String: Any]
+        let filter = body["filter"] as! [String: [String]]
+        precondition(filter == ["boards": ["101"], "status": ["open", "new"]])
+        precondition((try? desk.saveBoard(board, columns: [], placement: placement)) == nil)
+        precondition((try? desk.saveBoard(board, columns: columns, placement: placement)) == nil)
+        try await until { desk.feeds.count == 5 && desk.feeds.values.allSatisfy { $0.snapshot != nil } }
+        desk.search("DEMO-2", in: window)
+        precondition(desk.feeds.values.allSatisfy { $0.snapshot?.issues.map(\.key) == ["DEMO-2"] })
+        let before = server.searches.count
+        desk.refresh(group: window)
+        try await until { server.searches.count >= before + 5 && desk.feeds.values.allSatisfy { !$0.loading } }
+        precondition(desk.feeds.values.allSatisfy { $0.snapshot?.issues.map(\.key) == ["DEMO-2"] })
+        desk.moveRow(row, to: window)
+        desk.updateRow(row.id) { $0.height = 215; $0.collapsed = true }
+        try desk.saveBoard(board, columns: [columns[1]], placement: placement, editing: row)
+        let saved = try SettingsStore(folder: folder).read()!
+        let restored = saved.visibleRows(in: window)
+        precondition(restored[0].id == row.id && restored[0].collapsed && restored[0].height == 215)
+        precondition(restored[0].members(saved) == [members[1]] && restored[1].members(saved) == original)
+        let second = UUID()
+        desk.updateRow(row.id) { $0.window = second }
+        try await until { desk.feeds[members[1].id]?.snapshot?.issues.count == 3 }
+        precondition(desk.prefs.visibleRows(in: second).count == 1 && desk.searchTexts[window] == "DEMO-2")
+        desk.join(row, below: restored[1])
+        precondition(desk.prefs.visibleRows(in: window).map(\.id) == [window, row.id])
+        try await until { desk.feeds[members[1].id]?.snapshot?.issues.count == 1 }
+        var above = placement
+        above.position = .above
+        let first = Column(group: UUID(), name: "Custom", source: "Queue: DEMO")
+        try desk.save(first, creating: true, newRow: "Manual", placement: above)
+        precondition(desk.prefs.visibleRows(in: window).map(\.id) == [first.group, window, row.id])
+        desk.deleteRow(first.group)
+        desk.deleteRow(row.id)
+        precondition(desk.prefs.columns == original && desk.feeds[members[1].id] == nil)
+        print("Board catalog, status mapping, vertical groups, window search and persistence OK")
+    }
+
+
+    private static func boardSync(_ folder: URL) async throws {
+        let board = TrackerBoard(id: 101, name: "Demo")
+        let server = Server()
+        server.total = 1
+        let vault = TestVault()
+        vault.account = account
+        let desk = Desk(folder: folder, vault: vault, client: server.client)
+        await desk.restoreConnection()
+        let placement = RowPlacement(anchor: nil)
+        let initial = try await desk.catalog { try await $0.boardColumns(board.id) }
+        try desk.saveBoard(board, columns: initial, placement: placement)
+        let mirror = desk.prefs.orderedRows.last!
+        try desk.saveBoard(board, columns: initial, placement: placement, selection: [9])
+        let custom = desk.prefs.orderedRows.last!
+        func members(_ row: PanelRow) -> [Column] { row.members(desk.prefs) }
+        let stable = members(mirror)[1].id
+        let removed = members(custom)[0].id
+        var local = members(mirror)[1]
+        local.tint = .rose
+        local.width = 380
+        local.fields = [.key, .status]
+        try desk.save(local, creating: false)
+        try await until { desk.feeds[stable]?.snapshot != nil && desk.feeds[removed]?.snapshot != nil }
+        let start = server.columnChecks
+        let now = Date()
+        desk.refresh(dueOnly: true, now: now.addingTimeInterval(295))
+        try await Task.sleep(for: .milliseconds(50))
+        precondition(server.columnChecks == start)
+        server.boardColumns = [
+            ["id": 2, "name": "Changed", "statuses": [["key": "testing"]]],
+            ["id": 7, "name": "Ready", "statuses": [["key": "ready"]]]
+        ]
+        desk.refresh(dueOnly: true, now: now.addingTimeInterval(301))
+        try await until { desk.boardNotices[custom.id] != nil && desk.feeds[stable]?.snapshot != nil }
+        precondition(server.columnChecks == start + 1)
+        let updated = members(mirror)
+        precondition(updated.map(\.boardColumnID) == [2, 7] && updated[0].name == "Changed")
+        precondition(updated[0].id == stable && updated[0].width == 380 && updated[0].tint == .rose)
+        precondition(updated[0].fields == local.fields && updated[0].source == "boards=101&status=testing")
+        precondition(members(custom).first?.unavailable == true && desk.feeds[removed] == nil)
+        desk.search("Example", in: custom.window)
+        precondition(desk.feeds[removed] == nil)
+        desk.search("", in: custom.window)
+        server.boardColumns.insert(["id": 9, "name": "Renamed", "statuses": [["key":"again"]]], at: 1)
+        server.boardColumns.swapAt(0, 2)
+        desk.refresh(group: custom.window)
+        try await until { members(custom).first?.unavailable == nil && desk.feeds[removed]?.snapshot != nil }
+        precondition(members(mirror).map(\.boardColumnID) == [7, 9, 2])
+        precondition(members(custom).count == 1 && members(custom)[0].name == "New")
+        precondition(members(custom)[0].source == "boards=101&status=again")
+        precondition(desk.boardNotices[custom.id] == "Новые · 1")
+        let current = try await desk.catalog { try await $0.boardColumns(board.id) }
+        try desk.saveBoard(board, columns: current, placement: placement, editing: custom, selection: [7])
+        precondition(desk.boardNotices[custom.id] == nil && members(custom).map(\.boardColumnID) == [7])
+        let restored = try SettingsStore(folder: folder).read()!
+        precondition(restored.rows == desk.prefs.rows && restored.columns == desk.prefs.columns)
+        var legacy = mirror
+        legacy.syncMode = nil
+        precondition(legacy.mode(for: members(mirror), available: current) == .mirror)
+        precondition(legacy.mode(for: members(custom), available: current) == .custom)
+        let saved = desk.prefs.columns
+        server.status = 500
+        desk.refresh()
+        try await until { desk.boardNotices[mirror.id] == "Сбой синхронизации" }
+        precondition(desk.prefs.columns == saved)
+        server.status = 200
+        server.boardColumns = []
+        desk.refresh()
+        try await until { members(mirror).allSatisfy { $0.unavailable == true } }
+        precondition(!members(mirror).isEmpty)
+        try await until { desk.feeds.values.allSatisfy { !$0.loading } }
+        server.hold = true
+        desk.refresh(group: mirror.window)
+        try await until { server.waiting != nil }
+        try desk.disconnect()
+        server.release()
+        try await Task.sleep(for: .milliseconds(60))
+        precondition(desk.boardNotices.isEmpty && desk.feeds.isEmpty && desk.connection == nil)
+        print("Board sync, manual and periodic refresh, removal, recovery, migration and cancellation OK")
+    }
+
 
     private static func eraseAndRetry(_ folder: URL) async throws {
         let files = FileManager.default

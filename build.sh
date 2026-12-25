@@ -16,7 +16,7 @@ if [[ -n "${SWIFT_MODULE_CACHE_PATH:-}" ]]; then
     options+=(-module-cache-path "$SWIFT_MODULE_CACHE_PATH")
 fi
 
-swiftc "${options[@]}" Sources/{Tracker,Storage,Model,Panel}.swift Tests/*.swift -o "$staging/tests"
+swiftc "${options[@]}" Sources/{Tracker,Storage,Model,Groups,Panel}.swift Tests/*.swift -o "$staging/tests"
 "$staging/tests"
 if [[ "${1:-}" == --test ]]; then exit 0; fi
 

@@ -105,6 +105,8 @@ struct Column: Codable, Identifiable, Equatable {
     var interval = 0
     var width = 300.0
     var hidden = false
+    var boardColumnID: Int?
+    var unavailable: Bool?
     var sizingKey: String { "\(id):\(width)" }
 
     func search() throws -> Search {
@@ -137,6 +139,7 @@ struct Preferences: Codable {
     var floating = false
     var spaces = true
     var columns = Column.initial()
+    var rows: [PanelRow]?
 
     mutating func validate() throws {
         guard Self.intervals.contains(interval), (0.1...1).contains(opacity),
@@ -146,6 +149,20 @@ struct Preferences: Codable {
         }
         guard columns.contains(where: { !$0.hidden }) else {
             throw DeskError("Оставьте хотя бы одну видимую колонку.")
+        }
+        if let rows {
+            guard Set(rows.map(\.id)).count == rows.count,
+                  rows.allSatisfy({ !$0.name.trimmed.isEmpty && ($0.height.map { (130...2400).contains($0) } ?? true) }) else {
+                throw DeskError("Проверьте параметры групп.")
+            }
+            let ordered = orderedRows
+            var boardIDs = [UUID: Set<Int>]()
+            for row in ordered {
+                if let boardID = row.boardID, !boardIDs[row.window, default: []].insert(boardID).inserted {
+                    throw DeskError("Эта доска уже есть в выбранном окне.")
+                }
+            }
+            self.rows = ordered
         }
         for index in columns.indices {
             let col = columns[index]
@@ -188,9 +205,12 @@ struct Feed {
     @Published private(set) var connecting = false
     @Published private(set) var testing = false
     @Published private(set) var previewMessage = ""
+    @Published private(set) var boardNotices = [UUID: String]()
     @Published var warning: String?
     var layout: () -> Void = {}
     var edit: (Column?) -> Void = { _ in }
+    var editBoard: (_ anchor: UUID?, _ existing: PanelRow?) -> Void = { _, _ in }
+    var createRow: (UUID?) -> Void = { _ in }
     var closeEditor: () -> Void = {}
 
     private var newSettings = false
@@ -198,6 +218,10 @@ struct Feed {
     private let vault: any CredentialStore
     private let client: (Connection) -> Tracker
     private var jobs = [UUID: Task<Void, Never>]()
+    private var boardJobs = [Int: Task<Void, Never>]()
+    private var boardChecks = [Int: Date]()
+    private var blockedBoards = Set<Int>()
+    private var requestedRows = Set<UUID>()
     private var verification: Task<Void, Never>?
     private var preview: Task<Void, Never>?
 
@@ -287,7 +311,7 @@ struct Feed {
         guard let connection, !connecting, !recoveryNeeded, needsBinding else { return }
         do {
             var next = prefs
-            if useDefaults { next.columns = Column.initial() }
+            if useDefaults { next.columns = Column.initial(); next.rows = nil }
             try store.backupIfPresent()
             next.owner = connection.scope
             try commit(next)
@@ -370,6 +394,12 @@ struct Feed {
 
     private func cancelLoads() {
         cancelPreview()
+        for job in boardJobs.values { job.cancel() }
+        boardJobs.removeAll()
+        boardChecks.removeAll()
+        boardNotices.removeAll()
+        blockedBoards.removeAll()
+        requestedRows.removeAll()
         for job in jobs.values { job.cancel() }
         jobs.removeAll()
         feeds.removeAll()
@@ -389,13 +419,18 @@ struct Feed {
     }
 
     func availableQueues() async throws -> [TrackerQueue] {
+        try await catalog { try await $0.queues() }
+    }
+
+    func catalog<T>(_ load: (Tracker) async throws -> T) async throws -> T {
         guard canSearch, let connection else {
             throw DeskError("Сначала настройте подключение и подтвердите колонки.")
         }
         do {
-            let queues = try await client(connection).queues()
+            let values = try await load(client(connection))
+            try Task.checkCancellation()
             guard canSearch, self.connection?.scope == connection.scope else { throw CancellationError() }
-            return queues
+            return values
         } catch AccessError.unauthorized {
             if !Task.isCancelled, self.connection?.scope == connection.scope,
                self.connection?.token == connection.token { expireAccess() }
@@ -439,7 +474,7 @@ struct Feed {
         cancelPreview()
     }
 
-    private func commit(_ updated: Preferences) throws {
+    func commit(_ updated: Preferences, refreshAfterCommit: Bool = true) throws {
         guard !readingCredentials, credentialError == nil else { throw DeskError("Сначала проверьте доступ к Связке ключей.") }
         guard !recoveryNeeded else { throw DeskError("Сначала восстановите настройки.") }
         var next = updated
@@ -448,18 +483,28 @@ struct Feed {
         catch { throw DeskError("Настройки не сохранены. Проверьте права на папку и место на диске.") }
         for col in prefs.columns {
             let updated = next.columns.first { $0.id == col.id }
-            if col.group != updated?.group || col.source != updated?.source || col.queueKey != updated?.queueKey ||
-                col.limit != updated?.limit || updated?.hidden == true {
+            if col.group != updated?.group || prefs.window(for: col.group) != next.window(for: col.group) ||
+                col.source != updated?.source || col.queueKey != updated?.queueKey ||
+                col.limit != updated?.limit || updated?.hidden == true || col.unavailable != updated?.unavailable {
                 jobs.removeValue(forKey: col.id)?.cancel()
                 feeds[col.id] = nil
             }
         }
-        let groups = Set(next.columns.filter { !$0.hidden }.map(\.group))
+        let groups = Set(next.columns.filter { !$0.hidden }.map { next.window(for: $0.group) })
         searchTexts = searchTexts.filter { groups.contains($0.key) }
+        let currentRows = next.orderedRows
+        let boardIDs = Set(currentRows.compactMap(\.boardID))
+        for id in Array(boardJobs.keys) where !boardIDs.contains(id) {
+            boardJobs.removeValue(forKey: id)?.cancel()
+        }
+        boardChecks = boardChecks.filter { boardIDs.contains($0.key) }
+        blockedBoards.formIntersection(boardIDs)
+        requestedRows.formIntersection(currentRows.map(\.id))
+        boardNotices = boardNotices.filter { id, _ in currentRows.contains { $0.id == id } }
         prefs = next
         warning = nil
         layout()
-        refresh(dueOnly: true)
+        if refreshAfterCommit { refresh(dueOnly: true) }
     }
 
     func change(_ update: (inout Preferences) -> Void) {
@@ -469,14 +514,25 @@ struct Feed {
         catch { warning = error.localizedDescription }
     }
 
-    func save(_ column: Column, creating: Bool) throws {
+    func save(_ column: Column, creating: Bool, newRow: String? = nil,
+              placement: RowPlacement = RowPlacement(anchor: nil)) throws {
         var next = prefs
         var edited = column
         edited.name = edited.name.trimmed
         _ = try edited.search()
+        if let newRow {
+            let id = edited.group
+            try next.insert(PanelRow(id: id, window: id, name: newRow.trimmed), at: placement)
+        }
         if let index = next.columns.firstIndex(where: { $0.id == edited.id }) {
             guard !creating else { throw DeskError("Колонка уже существует.") }
-            edited.hidden = next.columns[index].hidden
+            let current = next.columns[index]
+            edited.hidden = current.hidden
+            if current.boardColumnID != nil {
+                edited.source = current.source
+                edited.unavailable = current.unavailable
+                if next.mirrorsBoard(current.group) { edited.name = current.name }
+            }
             next.columns[index] = edited
         } else {
             guard creating else { throw DeskError("Колонка удалена. Откройте редактор заново.") }
@@ -490,6 +546,9 @@ struct Feed {
         guard next.columns.count > 1, let index = next.columns.firstIndex(where: { $0.id == id }) else {
             throw DeskError("Эту колонку нельзя удалить.")
         }
+        guard !next.mirrorsBoard(next.columns[index].group) else {
+            throw DeskError("Для удаления колонки выберите режим «Свой набор».")
+        }
         next.columns.remove(at: index)
         if next.columns.allSatisfy(\.hidden) { next.columns[0].hidden = false }
         try commit(next)
@@ -499,7 +558,8 @@ struct Feed {
         let previous = searchTexts[group] ?? ""
         searchTexts[group] = text
         guard text.trimmed != previous.trimmed, canSearch else { return }
-        for col in prefs.columns where col.group == group && !col.hidden {
+        for col in prefs.columns where prefs.window(for: col.group) == group && !col.hidden && col.unavailable != true {
+            if let board = prefs.boardID(for: col.group), blockedBoards.contains(board) { continue }
             jobs.removeValue(forKey: col.id)?.cancel()
             var feed = feeds[col.id] ?? Feed()
             if previous.trimmed.isEmpty { feed.unfiltered = feed.snapshot }
@@ -530,20 +590,100 @@ struct Feed {
         load(col, request: .more(snapshot))
     }
 
-    func refresh(_ id: UUID? = nil, group: UUID? = nil, dueOnly: Bool = false) {
+    private static let boardCheckInterval: TimeInterval = 5 * 60
+
+    func boardSaved(_ boardID: Int, rowID: UUID) {
+        boardJobs.removeValue(forKey: boardID)?.cancel()
+        requestedRows.subtract(prefs.orderedRows.filter { $0.boardID == boardID }.map(\.id))
+        boardChecks[boardID] = Date()
+        boardNotices[rowID] = nil
+        blockedBoards.remove(boardID)
+        refresh(dueOnly: true)
+    }
+
+    private func checkBoard(_ boardID: Int, dueOnly: Bool, now: Date) {
+        guard boardJobs[boardID] == nil else { return }
+        if dueOnly, let last = boardChecks[boardID],
+           now.timeIntervalSince(last) < Self.boardCheckInterval { return }
+        boardChecks[boardID] = now
+        boardJobs[boardID] = Task {
+            do {
+                let items = try await catalog { try await $0.boardColumns(boardID) }
+                try Task.checkCancellation()
+                let available = items.filter { !$0.statuses.isEmpty }
+                let rows = prefs.orderedRows.filter { $0.boardID == boardID }
+                var next = prefs
+                for row in rows { try next.applyBoard(available, to: row.id) }
+                if next.rows != prefs.rows || next.columns != prefs.columns {
+                    try commit(next, refreshAfterCommit: false)
+                }
+                blockedBoards.remove(boardID)
+                let ids = Set(available.map(\.id))
+                for row in prefs.orderedRows where row.boardID == boardID {
+                    let missing = row.members(prefs).filter { $0.unavailable == true }
+                    let added = ids.subtracting(row.knownColumnIDs ?? Array(ids))
+                    if !missing.isEmpty {
+                        boardNotices[row.id] = "Недоступны · \(missing.count)"
+                    } else if !added.isEmpty {
+                        boardNotices[row.id] = "Новые · \(added.count)"
+                    } else {
+                        boardNotices[row.id] = nil
+                    }
+                }
+            } catch {
+                guard !Task.isCancelled, canSearch else { return }
+                let denied = error as? AccessError == .forbidden
+                if denied { blockedBoards.insert(boardID) }
+                for row in prefs.orderedRows where row.boardID == boardID {
+                    boardNotices[row.id] = denied ? "Нет доступа" : "Сбой синхронизации"
+                    if denied {
+                        for column in row.members(prefs) {
+                            jobs.removeValue(forKey: column.id)?.cancel()
+                            feeds[column.id] = Feed(error: error.localizedDescription)
+                        }
+                    }
+                }
+            }
+            boardJobs[boardID] = nil
+            refreshTasks(boardID: boardID, dueOnly: true)
+            requestedRows.subtract(prefs.orderedRows.filter { $0.boardID == boardID }.map(\.id))
+        }
+    }
+
+    func refresh(_ id: UUID? = nil, group: UUID? = nil, dueOnly: Bool = false, now: Date = Date()) {
         guard canSearch else { return }
-        for col in prefs.columns where !col.hidden && (id == nil || id == col.id) && jobs[col.id] == nil {
-            if let group, col.group != group { continue }
+        if id == nil {
+            let targets = prefs.orderedRows.filter { group == nil || $0.window == group }
+            if !dueOnly {
+                requestedRows.formUnion(targets.filter { $0.boardID != nil }.map(\.id))
+            }
+            for boardID in Set(targets.compactMap(\.boardID)) {
+                checkBoard(boardID, dueOnly: dueOnly, now: now)
+            }
+        }
+        refreshTasks(id, group: group, dueOnly: dueOnly)
+    }
+
+    private func refreshTasks(_ id: UUID? = nil, group: UUID? = nil, boardID: Int? = nil, dueOnly: Bool) {
+        guard canSearch else { return }
+        for col in prefs.columns where !col.hidden && col.unavailable != true && (id == nil || id == col.id) && jobs[col.id] == nil {
+            if let group, prefs.window(for: col.group) != group { continue }
+            let board = prefs.boardID(for: col.group)
+            if let boardID, board != boardID { continue }
+            if let board, boardJobs[board] != nil || blockedBoards.contains(board) { continue }
             let interval = col.interval == 0 ? prefs.interval : col.interval
-            if dueOnly, let last = feeds[col.id]?.lastAttempt, Date().timeIntervalSince(last) < Double(interval) { continue }
+            if dueOnly, !requestedRows.contains(col.group), let last = feeds[col.id]?.lastAttempt, Date().timeIntervalSince(last) < Double(interval) { continue }
             feeds[col.id]?.unfiltered = nil
             load(col, request: .refresh(pages: feeds[col.id]?.snapshot?.loadedPages ?? 1))
         }
     }
 
+
     private func load(_ col: Column, request: IssueLoad, debounce: Bool = false) {
         guard canSearch, let connection else { return }
-        let text = searchTexts[col.group]?.trimmed ?? ""
+        guard col.unavailable != true else { return }
+        if let board = prefs.boardID(for: col.group), blockedBoards.contains(board) { return }
+        let text = searchTexts[prefs.window(for: col.group)]?.trimmed ?? ""
         let id = col.id
         let cachedTitles: [IssueTitle]?
         switch request {

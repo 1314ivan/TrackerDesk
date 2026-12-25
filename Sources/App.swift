@@ -31,11 +31,16 @@ import ServiceManagement
         add("Скрыть панели", #selector(hide))
         add("Обновить всё", #selector(refresh), "r")
         menu.addItem(.separator())
+        add("Добавить доску…", #selector(newBoard))
         add("Новый виджет…", #selector(newPanel))
         add("Настройки…", #selector(configure), ",")
         menu.addItem(.separator())
         add("Завершить TrackerDesk", #selector(quit), "q")
         status.menu = menu
+        desk.editBoard = { [weak self] anchor, existing in self?.editBoard(anchor, existing: existing) }
+        desk.createRow = { [weak self] anchor in
+            self?.edit(Column(group: UUID(), name: "Новая колонка", source: ""), placement: RowPlacement(anchor: anchor))
+        }
         desk.layout = { [weak self] in self?.layout() }
         desk.closeEditor = { [weak self] in self?.editor?.close() }
         desk.edit = { [weak self] column in
@@ -81,11 +86,14 @@ import ServiceManagement
     }
 
     private func layout() {
-        let groups = Dictionary(grouping: desk.prefs.columns.filter { !$0.hidden }, by: \.group)
+        let groups = Dictionary(grouping: desk.prefs.columns.filter { !$0.hidden }) { desk.prefs.window(for: $0.group) }
         for id in Array(panels.keys) where groups[id] == nil { panels.removeValue(forKey: id)?.close() }
         for (id, members) in groups {
             let bounds = panels[id]?.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1200, height: 800)
-            let width = members.reduce(20.0) { $0 + $1.width } + Double(members.count - 1) * 14
+            let widths = Dictionary(grouping: members, by: \.group).values.map { row in
+                row.reduce(20.0) { $0 + $1.width } + Double(row.count - 1) * 14
+            }
+            let width = widths.max() ?? 320
             let size = NSSize(width: min(width, bounds.width - 50), height: min(590, bounds.height - 70))
             let fresh = panels[id] == nil
             let sizing = members.map(\.sizingKey).joined()
@@ -186,13 +194,29 @@ import ServiceManagement
         NSApp.activate()
         settings?.makeKeyAndOrderFront(nil)
     }
-    private func edit(_ column: Column) {
+    @objc func newBoard() { editBoard(nil, existing: nil) }
+
+    private func editBoard(_ anchor: UUID?, existing: PanelRow?) {
+        guard desk.canSearch else { configure(); return }
+        if editor?.isVisible != true {
+            let view = BoardEditor(desk: desk, existing: existing, close: { [weak self] in self?.editor?.close() },
+                                   placement: RowPlacement(anchor: anchor))
+            editor = window(existing == nil ? "Добавить доску" : "Выбрать колонки", height: 680, view)
+        }
+        NSApp.activate()
+        editor?.makeKeyAndOrderFront(nil)
+    }
+
+    private func edit(_ column: Column, placement: RowPlacement? = nil) {
         guard !desk.readingCredentials, desk.credentialError == nil, !desk.recoveryNeeded, !desk.needsBinding else {
             configure()
             return
         }
         if editor?.isVisible != true {
-            let view = Editor(desk: desk, col: column, creating: !desk.prefs.columns.contains { $0.id == column.id }) { [weak self] in self?.editor?.close() }
+            let view = Editor(desk: desk, col: column, creating: !desk.prefs.columns.contains { $0.id == column.id },
+                              close: { [weak self] in self?.editor?.close() },
+                              placement: placement ?? RowPlacement(anchor: nil), rowName: placement == nil ? nil : "")
+
             editor = window("TrackerDesk · Колонка", height: 735, view)
         }
         NSApp.activate()

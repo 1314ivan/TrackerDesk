@@ -67,12 +67,20 @@ struct Editor: View {
     let close: () -> Void
     @LocalState private var message = ""
     @LocalState private var deleting = false
+    @LocalState var placement = RowPlacement(anchor: nil)
+    @LocalState var rowName: String? = nil
 
     var body: some View {
         VStack(spacing: 0) {
             Form {
-                Section("Колонка") {
-                    TextField("Название", text: $col.name)
+                if rowName != nil {
+                    Section("Новая группа") {
+                        TextField("Название группы", text: Binding(get: { rowName ?? "" }, set: { rowName = $0 }))
+                    }
+                    PlacementPicker(prefs: desk.prefs, placement: $placement)
+                }
+                Section(rowName == nil ? "Колонка" : "Первая колонка") {
+                    TextField("Название", text: $col.name).disabled(desk.prefs.mirrorsBoard(col.group))
                     HStack {
                         Text("Цвет")
                         Spacer()
@@ -83,18 +91,18 @@ struct Editor: View {
                             }.buttonStyle(.plain)
                         }
                     }
-                    Picker("Панель", selection: $col.group) {
-                        ForEach(desk.prefs.columns.filter { item in
-                            desk.prefs.columns.first(where: { $0.group == item.group })?.id == item.id
-                        }) { first in
-                            Text("С «\(first.name)»").tag(first.group)
+                    if rowName == nil && col.boardColumnID == nil {
+                        Picker("Группа", selection: $col.group) {
+                            ForEach(desk.prefs.orderedRows.filter { $0.boardID == nil }) { row in
+                                Text(row.name).tag(row.id)
+                            }
+                            if !desk.prefs.columns.contains(where: { $0.group == col.group }) {
+                                Text("Отдельное окно").tag(col.group)
+                            }
                         }
-                        if !desk.prefs.columns.contains(where: { $0.group == col.group }) {
-                            Text("Отдельное окно").tag(col.group)
+                        if desk.prefs.columns.contains(where: { $0.group == col.group && $0.id != col.id }) {
+                            Button("Вынести в отдельное окно") { col.group = UUID() }
                         }
-                    }
-                    if desk.prefs.columns.contains(where: { $0.group == col.group && $0.id != col.id }) {
-                        Button("Вынести в отдельное окно") { col.group = UUID() }
                     }
                     HStack {
                         Text("Ширина")
@@ -102,17 +110,22 @@ struct Editor: View {
                         Text("\(Int(col.width)) пт").monospacedDigit()
                     }
                 }
-                Section("Ссылка на поиск, запрос, ID фильтра или JSON 2.0") {
-                    QueuePicker(desk: desk, selection: $col.queueKey)
-                        .onChange(of: col.queueKey) { desk.cancelPreview(); message = "" }
-                    Text("Чтобы показать всю очередь, выберите её и оставьте запрос пустым.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    TextEditor(text: $col.source).font(.system(size: 12, design: .monospaced))
-                        .frame(height: 60).onChange(of: col.source) { desk.cancelPreview(); message = "" }
-                    HStack {
-                        Button("Проверить запрос") { message = ""; desk.checkQuery(col) }.disabled(desk.testing)
-                        if desk.testing { ProgressView().controlSize(.small) }
-                        Text(desk.previewMessage).font(.caption).textSelection(.enabled).lineLimit(3)
+                Section(col.boardColumnID == nil ? "Ссылка на поиск, запрос, ID фильтра или JSON 2.0" : "Доска Трекера") {
+                    if col.boardColumnID != nil {
+                        Text("Статусы задаёт доска. Для изменения состава группы откройте «Выбрать колонки».")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        QueuePicker(desk: desk, selection: $col.queueKey)
+                            .onChange(of: col.queueKey) { desk.cancelPreview(); message = "" }
+                        Text("Чтобы показать всю очередь, выберите её и оставьте запрос пустым.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        TextEditor(text: $col.source).font(.system(size: 12, design: .monospaced))
+                            .frame(height: 60).onChange(of: col.source) { desk.cancelPreview(); message = "" }
+                        HStack {
+                            Button("Проверить запрос") { message = ""; desk.checkQuery(col) }.disabled(desk.testing)
+                            if desk.testing { ProgressView().controlSize(.small) }
+                            Text(desk.previewMessage).font(.caption).textSelection(.enabled).lineLimit(3)
+                        }
                     }
                     Stepper("Загружать за раз · \(col.limit)", value: $col.limit, in: Tracker.limits)
                     IntervalPicker(seconds: $col.interval, individual: true)
@@ -132,7 +145,7 @@ struct Editor: View {
                 Text(message).font(.callout).foregroundStyle(.red).padding(.horizontal)
             }
             HStack {
-                if !creating && desk.prefs.columns.count > 1 {
+                if !creating && desk.prefs.columns.count > 1 && !desk.prefs.mirrorsBoard(col.group) {
                     Button("Удалить…", role: .destructive) { deleting = true }
                         .confirmationDialog("Удалить колонку «\(col.name)»? Задачи останутся в Трекере.", isPresented: $deleting) {
                             Button("Удалить колонку", role: .destructive) {
@@ -147,15 +160,100 @@ struct Editor: View {
                 Button("Отмена", action: close).keyboardShortcut(.cancelAction)
                 Button("Сохранить") {
                     do {
-                        try desk.save(col, creating: creating)
+                        try desk.save(col, creating: creating, newRow: rowName, placement: placement)
                         close()
                     } catch { message = error.localizedDescription }
                 }.keyboardShortcut(.defaultAction)
-                .disabled(col.name.trimmed.isEmpty || (!col.fields.contains(.title) && !col.fields.contains(.key)))
+                .disabled(rowName?.trimmed.isEmpty == true || col.name.trimmed.isEmpty || (!col.fields.contains(.title) && !col.fields.contains(.key)))
             }.padding()
         }
     }
 }
+
+private struct GroupSettings: View {
+    @ObservedObject var desk: Desk
+    let row: PanelRow
+    let siblings: [PanelRow]
+    @LocalState private var folded = false
+
+    private var columns: [Column] { row.members(desk.prefs) }
+
+    private func move(_ column: Column, by offset: Int) {
+        desk.change { prefs in
+            let indices = prefs.columns.indices.filter { prefs.columns[$0].group == row.id }
+            guard !prefs.mirrorsBoard(row.id),
+                  let current = indices.firstIndex(where: { prefs.columns[$0].id == column.id }),
+                  indices.indices.contains(current + offset) else { return }
+            prefs.columns.swapAt(indices[current], indices[current + offset])
+        }
+    }
+
+    private func tile(_ column: Column) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Circle().fill(column.tint.color).frame(width: 9, height: 9)
+                Text(column.name).fontWeight(.medium).lineLimit(1).help(column.name)
+                if column.unavailable == true {
+                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange).help("Недоступна на доске")
+                }
+            }.opacity(column.hidden ? 0.5 : 1)
+            HStack(spacing: 2) {
+                if row.syncMode != .mirror && columns.count > 1 {
+                    ActionIcon(icon: "chevron.left", label: "Левее в группе") { move(column, by: -1) }
+                        .disabled(columns.first?.id == column.id)
+                    ActionIcon(icon: "chevron.right", label: "Правее в группе") { move(column, by: 1) }
+                        .disabled(columns.last?.id == column.id)
+                }
+                Spacer(minLength: 0)
+                ActionIcon(icon: column.hidden ? "eye.slash" : "eye", label: column.hidden ? "Показать" : "Скрыть") {
+                    desk.change { prefs in
+                        if let index = prefs.columns.firstIndex(where: { $0.id == column.id }) {
+                            prefs.columns[index].hidden.toggle()
+                        }
+                    }
+                }.disabled(!column.hidden && desk.prefs.columns.filter { !$0.hidden }.count == 1)
+                Button("Изменить") { desk.edit(column) }.controlSize(.small)
+            }
+        }
+        .padding(9)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(.primary.opacity(0.07)))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                Button { folded.toggle() } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: folded ? "chevron.right" : "chevron.down").font(.caption.bold()).frame(width: 12)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(row.name).fontWeight(.semibold).lineLimit(1).help(row.name)
+                            let source = row.syncMode?.rawValue ?? (row.boardID == nil ? "Вручную" : "Доска")
+                            Text("\(source) · Видно \(columns.filter { !$0.hidden }.count) из \(columns.count)")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                Spacer(minLength: 0)
+                if row.boardID != nil {
+                    Button("Выбрать колонки…") { desk.editBoard(nil, row) }
+                } else {
+                    Button("＋ Колонка") { desk.edit(Column(group: row.id, name: "Новая колонка", source: "")) }
+                }
+                RowMenu(desk: desk, row: row, rows: siblings)
+            }
+            if let notice = desk.boardNotices[row.id] {
+                Button(notice) { desk.editBoard(nil, row) }.buttonStyle(.link)
+            }
+            if !folded {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 181), spacing: 8)], spacing: 8) {
+                    ForEach(columns) { col in tile(col) }
+                }
+            }
+        }.padding(.vertical, 4)
+    }
+}
+
 
 struct SettingsView: View {
     @ObservedObject var desk: Desk
@@ -235,30 +333,21 @@ struct SettingsView: View {
             Form {
                 notices
                 Section("Виджеты и группы") {
-                    ForEach(Array(desk.prefs.columns.enumerated()), id: \.element.id) { index, col in
-                        HStack {
-                            Circle().fill(col.tint.color).frame(width: 9)
-                            VStack(alignment: .leading) {
-                                Text(col.name).fontWeight(.medium)
-                                let members = desk.prefs.columns.filter { $0.group == col.group }
-                                Text(members.count == 1 ? "Отдельное окно" : "Панель · " + members.map(\.name).joined(separator: " / "))
-                                    .lineLimit(1).font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            ActionIcon(icon: "chevron.up", label: "Выше") {
-                                desk.change { $0.columns.swapAt(index, index - 1) }
-                            }.disabled(index == 0)
-                            ActionIcon(icon: "chevron.down", label: "Ниже") {
-                                desk.change { $0.columns.swapAt(index, index + 1) }
-                            }.disabled(index == desk.prefs.columns.count - 1)
-                            ActionIcon(icon: col.hidden ? "eye.slash" : "eye", label: col.hidden ? "Показать" : "Скрыть") {
-                                desk.change { $0.columns[index].hidden.toggle() }
-                            }.disabled(!col.hidden && desk.prefs.columns.filter { !$0.hidden }.count == 1)
-                            Button("Изменить") { desk.edit(col) }
+                    HStack {
+                        Button("＋ Из доски…") { desk.editBoard(nil, nil) }
+                        Button("Группа вручную…") { desk.createRow(nil) }
+                        Button("Новый виджет") { desk.edit(Column(group: UUID(), name: "Новая колонка", source: "")) }
+                    }
+                }.disabled(desk.recoveryNeeded || desk.needsBinding)
+                let windows = desk.prefs.windowOrder
+                ForEach(Array(windows.enumerated()), id: \.element) { index, window in
+                    let rows = desk.prefs.orderedRows.filter { $0.window == window }
+                    Section("Окно \(index + 1)") {
+                        ForEach(rows) { row in
+                            GroupSettings(desk: desk, row: row, siblings: rows)
                         }
                     }
-                    Button("＋ Новый виджет") { desk.edit(Column(group: UUID(), name: "Новая колонка", source: "")) }
-                }.disabled(desk.recoveryNeeded || desk.needsBinding)
+                }.disabled(!desk.canSearch)
                 Section("Оформление") {
                     Picker("Стиль", selection: pref(\.useGlass)) {
                         Text("Стекло").tag(true)

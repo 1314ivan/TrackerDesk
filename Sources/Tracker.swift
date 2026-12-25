@@ -382,7 +382,7 @@ struct Tracker {
         return URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
     }()
 
-    private func request(_ path: String, body: Data? = nil, retry: Bool = true) async throws -> (Data, HTTPURLResponse) {
+    func request(_ path: String, body: Data? = nil, retry: Bool = true) async throws -> (Data, HTTPURLResponse) {
         try connection.validate()
         var request = URLRequest(url: URL(string: "https://api.tracker.yandex.net/v3/" + path)!)
         request.setValue("OAuth " + connection.token, forHTTPHeaderField: "Authorization")

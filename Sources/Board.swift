@@ -134,7 +134,6 @@ private struct ColumnHeading: View {
 private struct Lane: View {
     @ObservedObject var desk: Desk
     let column: Column
-    let mergedHeader: Bool
     let showControls: Bool
     var glass: Bool { desk.prefs.useGlass }
     var feed: Feed { desk.feeds[column.id] ?? Feed() }
@@ -142,19 +141,25 @@ private struct Lane: View {
     var body: some View {
         let issues = feed.snapshot?.issues ?? []
         VStack(spacing: glass ? 2 : 8) {
-            if !mergedHeader {
-                HStack(spacing: 6) {
-                    ColumnHeading(column: column, feed: feed, glass: glass)
-                    Spacer(minLength: 1)
-                    ActionIcon(icon: "slider.horizontal.3", label: "Настроить колонку") { desk.edit(column) }
-                        .opacity(showControls ? 1 : 0).allowsHitTesting(showControls)
-                }.padding(.horizontal, glass ? 9 : 5)
-            }
+            HStack(spacing: 6) {
+                ColumnHeading(column: column, feed: feed, glass: glass)
+                Spacer(minLength: 1)
+                ActionIcon(icon: "slider.horizontal.3", label: "Настроить колонку") { desk.edit(column) }
+                    .opacity(showControls ? 1 : 0).allowsHitTesting(showControls)
+            }.padding(.horizontal, glass ? 9 : 5)
             if let error = feed.error {
                 Text(error).font(.caption).foregroundStyle(glass ? Color.white : Color.orange)
                     .lineLimit(3).help(error).padding(.horizontal, 8)
             }
-            if !issues.isEmpty {
+            if column.unavailable == true {
+                VStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle")
+                    Text("Колонка недоступна на доске").multilineTextAlignment(.center)
+                    if let row = desk.prefs.rows?.first(where: { $0.id == column.group }) {
+                        Button("Выбрать колонки…") { desk.editBoard(nil, row) }
+                    }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if !issues.isEmpty {
                 ScrollView {
                     LazyVStack(spacing: glass ? 0 : 7) {
                         ForEach(issues) { issue in
@@ -176,7 +181,7 @@ private struct Lane: View {
                             }
                         }
                     }.padding(.horizontal, 2).padding(.bottom, 4)
-                }.id(desk.searchTexts[column.group])
+                }.id(desk.searchTexts[desk.prefs.window(for: column.group)])
                 .mask {
                     if glass {
                         VStack(spacing: 0) {
@@ -196,25 +201,175 @@ private struct Lane: View {
                     Text(feed.loading ? "Загрузка…" : (feed.error == nil ? "Нет задач" : "Нет данных"))
                 }.foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            if let snapshot = feed.snapshot {
-                HStack(spacing: 3) {
-                    Image(systemName: "clock")
-                    Text(snapshot.time, format: .dateTime.hour().minute())
-                        .help(snapshot.time.formatted())
-                    Spacer(minLength: 1)
-                    if let total = snapshot.total, snapshot.hasNext {
-                        Text("\(issues.count) из \(total)")
-                    } else if let count = snapshot.searchedCount {
-                        Text("\(issues.count) из \(count)")
-                    } else {
-                        Text("Загружено · \(issues.count)")
+        }
+    }
+}
+
+private struct RowStack: View {
+    @ObservedObject var desk: Desk
+    let rows: [PanelRow]
+    let height: CGFloat
+    let showControls: Bool
+    @LocalState private var resizing: UUID?
+    @LocalState private var dragHeight = 0.0
+    @LocalState private var startHeight = 0.0
+
+    private func rowHeight(_ row: PanelRow) -> Double {
+        let open = rows.filter { !$0.collapsed }
+        if open.count == 1 { return max(130, height - 42 * Double(rows.count)) }
+        // The last expanded row absorbs the remaining window height.
+        let fixed = open.dropLast().compactMap { resizing == $0.id ? dragHeight : $0.height }
+        let remaining = height - 42 * Double(rows.count) - fixed.reduce(0, +)
+        let flexible = max(1, open.count - fixed.count)
+        if resizing == row.id { return dragHeight }
+        if row.id != open.last?.id, let saved = row.height { return saved }
+        return max(130, remaining / Double(flexible))
+    }
+
+    private func divider(_ row: PanelRow, height: Double) -> some View {
+        ZStack {
+            Divider()
+            Capsule().fill(.secondary.opacity(0.55)).frame(width: 38, height: 3)
+        }.frame(height: 10).contentShape(Rectangle())
+        .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global)
+            .onChanged { value in
+                if resizing == nil { resizing = row.id; startHeight = height }
+                dragHeight = min(2400, max(130, startHeight + value.translation.height))
+            }
+            .onEnded { _ in
+                desk.updateRow(row.id) { $0.height = dragHeight }
+                resizing = nil
+            })
+        .help("Потяните, чтобы изменить высоту группы")
+    }
+
+    var body: some View {
+        ScrollView(.vertical) {
+            VStack(spacing: 0) {
+                ForEach(rows) { row in
+                    let columns = row.members(desk.prefs).filter { !$0.hidden }
+                    RowHeading(desk: desk, row: row, rows: rows, columns: columns)
+                        .frame(height: 32)
+                    if !row.collapsed {
+                        let laneHeight = rowHeight(row)
+                        GeometryReader { geo in
+                            let total = columns.reduce(0.0) { $0 + $1.width }
+                            let usable = geo.size.width - CGFloat(max(0, columns.count - 1)) * 14
+                            ScrollView(.horizontal) {
+                                HStack(spacing: 14) {
+                                    ForEach(columns) { col in
+                                        Lane(desk: desk, column: col, showControls: showControls)
+                                            .frame(width: max(230, usable * col.width / max(1, total)))
+                                    }
+                                }.frame(height: geo.size.height)
+                            }
+                        }.frame(height: laneHeight)
+                        if rows.last(where: { !$0.collapsed })?.id != row.id {
+                            divider(row, height: laneHeight)
+                        } else { Color.clear.frame(height: 10) }
+                    } else { Divider().frame(height: 10) }
+                }
+            }
+        }.scrollBounceBehavior(.basedOnSize)
+    }
+}
+
+struct RowMenu: View {
+    @ObservedObject var desk: Desk
+    let row: PanelRow
+    let rows: [PanelRow]
+    @LocalState private var renaming = false
+    @LocalState private var name = ""
+    @LocalState private var deleting = false
+
+    var body: some View {
+        Menu {
+            if row.boardID != nil {
+                Button("Выбрать колонки…") { desk.editBoard(nil, row) }
+            } else {
+                Button("Добавить колонку…") { desk.edit(Column(group: row.id, name: "Новая колонка", source: "")) }
+            }
+            Button("Добавить группу из доски…") { desk.editBoard(row.id, nil) }
+            Button("Создать группу вручную…") { desk.createRow(row.id) }
+            Divider()
+            Button("Переименовать…") { name = row.name; renaming = true }
+            if let index = rows.firstIndex(where: { $0.id == row.id }) {
+                if index > 0 { Button("Переместить выше") { desk.moveRow(row, to: rows[index-1].id) } }
+                if index + 1 < rows.count { Button("Переместить ниже") { desk.moveRow(row, to: rows[index+1].id) } }
+            }
+            if row.height != nil {
+                Button("Автоматическая высота") { desk.updateRow(row.id) { $0.height = nil } }
+            }
+            if rows.count > 1 {
+                Button("Вынести в отдельное окно") { desk.updateRow(row.id) { $0.window = UUID(); $0.height = nil } }
+            }
+            let otherRows = desk.prefs.orderedRows.filter { $0.window != row.window }
+            if !otherRows.isEmpty {
+                Menu("Перенести под группу") {
+                    ForEach(otherRows) { target in
+                        Button(target.name) { desk.join(row, below: target) }
                     }
                 }
-                .font(.system(size: 11).monospacedDigit())
-                .foregroundStyle(glass ? Color.white.opacity(0.78) : Color.secondary)
-                .padding(.horizontal, glass ? 10 : 5).frame(height: 26)
             }
+            if desk.prefs.columns.contains(where: { !$0.hidden && $0.group != row.id }) {
+                Divider()
+                Button("Удалить группу…", role: .destructive) { deleting = true }
+            }
+        } label: { Image(systemName: "ellipsis").frame(width: 26, height: 26) }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("Меню группы \(row.name)")
+        .alert("Название группы", isPresented: $renaming) {
+            TextField("Название", text: $name)
+            Button("Отмена", role: .cancel) {}
+            Button("Сохранить") { desk.updateRow(row.id) { $0.name = name.trimmed } }.disabled(name.trimmed.isEmpty)
         }
+        .confirmationDialog("Удалить группу «\(row.name)» со всеми колонками? Задачи останутся в Трекере.",
+                            isPresented: $deleting, titleVisibility: .visible) {
+            Button("Удалить группу", role: .destructive) { desk.deleteRow(row.id) }
+        }
+    }
+}
+
+private struct RowHeading: View {
+    @ObservedObject var desk: Desk
+    let row: PanelRow
+    let rows: [PanelRow]
+    let columns: [Column]
+    @LocalState private var targeted = false
+
+    private var count: Int? {
+        let totals = columns.compactMap { desk.feeds[$0.id]?.snapshot?.total }
+        return totals.count == columns.count ? totals.reduce(0, +) : nil
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if rows.count > 1 {
+                Image(systemName: "line.3.horizontal").foregroundStyle(.secondary)
+                    .draggable(row.id.uuidString).help("Перетащите на заголовок другой группы")
+            }
+            Button { desk.updateRow(row.id) { $0.collapsed.toggle() } } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: row.collapsed ? "chevron.right" : "chevron.down").font(.caption.bold())
+                    if row.boardID != nil { Image(systemName: "rectangle.split.3x1") }
+                    Text(row.name).fontWeight(.semibold).lineLimit(1)
+                    if let count { Text("\(count)").monospacedDigit().foregroundStyle(.secondary) }
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain).help(row.collapsed ? "Развернуть группу" : "Свернуть группу")
+            Spacer(minLength: 0)
+            if let notice = desk.boardNotices[row.id] {
+                Button { desk.editBoard(nil, row) } label: {
+                    Label(notice, systemImage: "exclamationmark.circle").font(.caption).lineLimit(1)
+                }.buttonStyle(.plain).foregroundStyle(.orange).help(notice + " · Выбрать колонки")
+            }
+            RowMenu(desk: desk, row: row, rows: rows)
+        }
+        .padding(.horizontal, 7).frame(maxHeight: .infinity)
+        .background(Color.accentColor.opacity(targeted ? 0.2 : 0), in: RoundedRectangle(cornerRadius: 6))
+        .dropDestination(for: String.self) { items, _ in
+            guard let source = rows.first(where: { $0.id.uuidString == items.first }), source.id != row.id else { return false }
+            desk.moveRow(source, to: row.id)
+            return true
+        } isTargeted: { targeted = $0 }
     }
 }
 
@@ -257,10 +412,10 @@ struct Board: View {
         Binding(get: { desk.searchTexts[group] ?? "" }, set: { desk.search($0, in: group) })
     }
 
-    private var columns: [Column] { desk.prefs.columns.filter { $0.group == group && !$0.hidden } }
+    private var rows: [PanelRow] { desk.prefs.visibleRows(in: group) }
     private var glass: Bool { desk.prefs.useGlass }
     private var showControls: Bool { !glass || hovering || voiceOver }
-    private var single: Column? { glass && columns.count == 1 && desk.canSearch ? columns.first : nil }
+
 
     private var searchField: some View {
         HStack(spacing: 6) {
@@ -295,25 +450,31 @@ struct Board: View {
     private var header: some View {
         HStack(spacing: 2) {
             HStack(spacing: 9) {
-                if let single {
-                    ColumnHeading(column: single, feed: desk.feeds[single.id] ?? Feed(), glass: true)
-                } else {
-                    if !glass {
-                        Image(systemName: "rectangle.split.3x1.fill").foregroundStyle(.blue)
-                            .font(.system(size: 17))
-                    }
-                    Text("Трекер").font(.system(size: 15, weight: .bold, design: .rounded))
+                if !glass {
+                    Image(systemName: "rectangle.split.3x1.fill").foregroundStyle(.blue)
+                        .font(.system(size: 17))
                 }
+                Text("Трекер").font(.system(size: 15, weight: .bold, design: .rounded))
                 Spacer(minLength: 2)
             }.frame(height: 34).overlay(DragArea().help("Перетащите панель за заголовок"))
             if showControls {
                 HStack(spacing: 1) {
-                    if let single {
-                        ActionIcon(icon: "slider.horizontal.3", label: "Настроить колонку") { desk.edit(single) }
-                    }
-                    ActionIcon(icon: "plus", label: "Добавить колонку") {
-                        desk.edit(Column(group: group, name: "Новая колонка", source: ""))
-                    }
+                    Menu {
+                        let manual = rows.filter { $0.boardID == nil }
+                        if manual.count == 1, let row = manual.first {
+                            Button("Добавить колонку…") { desk.edit(Column(group: row.id, name: "Новая колонка", source: "")) }
+                        } else if !manual.isEmpty {
+                            Menu("Добавить колонку") {
+                                ForEach(manual) { row in
+                                    Button(row.name) { desk.edit(Column(group: row.id, name: "Новая колонка", source: "")) }
+                                }
+                            }
+                        }
+                        Button("Добавить группу из доски…") { desk.editBoard(rows.last?.id, nil) }
+                        Button("Создать группу вручную…") { desk.createRow(rows.last?.id) }
+                    } label: { Image(systemName: "plus").frame(width: 26, height: 26) }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .accessibilityLabel("Добавить колонку или группу").disabled(!desk.canSearch)
                     ActionIcon(icon: desk.prefs.floating ? "pin.fill" : "pin", label: "Все панели поверх окон") {
                         desk.change { $0.floating.toggle() }
                     }
@@ -369,17 +530,7 @@ struct Board: View {
                 .padding(.top, glass ? 3 : 9)
                 .padding(.bottom, glass ? 4 : 0)
                 GeometryReader { geo in
-                    let total = columns.reduce(0.0) { $0 + $1.width }
-                    let usable = geo.size.width - CGFloat(max(0, columns.count - 1)) * 14
-                    ScrollView(.horizontal) {
-                        HStack(spacing: 14) {
-                            ForEach(columns) { col in
-                                Lane(desk: desk, column: col, mergedHeader: single != nil,
-                                     showControls: showControls)
-                                    .frame(width: max(230, usable * col.width / max(1, total)))
-                            }
-                        }.frame(height: geo.size.height)
-                    }
+                    RowStack(desk: desk, rows: rows, height: geo.size.height, showControls: showControls)
                 }.padding(.horizontal, glass ? 8 : 10).padding(.top, glass ? 0 : 9).padding(.bottom, glass ? 9 : 7)
             }
         }
