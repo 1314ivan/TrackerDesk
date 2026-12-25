@@ -1,8 +1,20 @@
 import Foundation
 
 struct DeskError: LocalizedError {
+    enum Diagnostic {
+        case invalidCredentials
+        case missingProfile
+        case http(Int)
+        case keychain(Int32)
+    }
+
     let errorDescription: String?
-    init(_ message: String) { errorDescription = message }
+    let diagnostic: Diagnostic?
+
+    init(_ message: String, diagnostic: Diagnostic? = nil) {
+        errorDescription = message
+        self.diagnostic = diagnostic
+    }
 }
 
 extension String {
@@ -19,7 +31,7 @@ struct Connection: Codable {
     func validate() throws {
         guard org.range(of: "^[a-zA-Z0-9_-]+$", options: .regularExpression) != nil,
               !token.isEmpty, token.utf8.allSatisfy({ (33...126).contains($0) }) else {
-            throw DeskError("Укажите ID организации и токен без префикса OAuth.")
+            throw DeskError("Укажите ID организации и токен без префикса OAuth.", diagnostic: .invalidCredentials)
         }
     }
 }
@@ -400,16 +412,16 @@ struct Tracker {
         guard let http = response as? HTTPURLResponse else { throw DeskError("Нет ответа от Трекера.") }
         switch http.statusCode {
         case 200: return (data, http)
-        case 400, 422: throw DeskError("Трекер отклонил запрос. Проверьте условия и имена полей.")
+        case 400, 422: throw DeskError("Трекер отклонил запрос. Проверьте условия и имена полей.", diagnostic: .http(http.statusCode))
         case 401: throw AccessError.unauthorized
         case 403: throw AccessError.forbidden
-        case 404: throw DeskError("Фильтр или ресурс не найден.")
+        case 404: throw DeskError("Фильтр или ресурс не найден.", diagnostic: .http(404))
         case 429:
             let delay = http.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init) ?? 6
             await schedule.pause(seconds: max(2, min(delay, 600)))
             if retry { return try await self.request(path, body: body, retry: false) }
-            throw DeskError("Трекер ограничил частоту запросов. Повторим при обновлении.")
-        default: throw DeskError("Ошибка Трекера (HTTP \(http.statusCode)).")
+            throw DeskError("Трекер ограничил частоту запросов. Повторим при обновлении.", diagnostic: .http(429))
+        default: throw DeskError("Ошибка Трекера (HTTP \(http.statusCode)).", diagnostic: .http(http.statusCode))
         }
     }
 
@@ -433,7 +445,7 @@ struct Tracker {
         let profile = try JSONDecoder().decode(Profile.self, from: data)
         if let id = profile.trackerUid, !id.trimmed.isEmpty { return "tracker-" + id }
         if let id = profile.uid, !id.trimmed.isEmpty { return "uid-" + id }
-        throw DeskError("Трекер не вернул профиль.")
+        throw DeskError("Трекер не вернул профиль.", diagnostic: .missingProfile)
     }
 
     func queues() async throws -> [TrackerQueue] {

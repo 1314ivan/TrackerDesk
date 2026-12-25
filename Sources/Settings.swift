@@ -49,9 +49,12 @@ private struct QueuePicker: View {
                 let result = try await desk.availableQueues()
                 try Task.checkCancellation()
                 queues = result
+                desk.eventLog.record(.columns, queues.isEmpty ? "Список очередей пуст" : "Список очередей загружен")
                 if queues.isEmpty { errorMessage = "Нет доступных очередей." }
             } catch {
-                if !Task.isCancelled { errorMessage = error.localizedDescription }
+                if Task.isCancelled { return }
+                desk.eventLog.record(.columns, "Не удалось загрузить очереди", error: error)
+                errorMessage = error.localizedDescription
             }
         }
         if !errorMessage.isEmpty {
@@ -152,7 +155,10 @@ struct Editor: View {
                                 do {
                                     try desk.delete(col.id)
                                     close()
-                                } catch { message = error.localizedDescription }
+                                } catch {
+                                    desk.eventLog.record(.columns, "Колонка не удалена", error: error)
+                                    message = error.localizedDescription
+                                }
                             }
                         }
                 }
@@ -162,7 +168,10 @@ struct Editor: View {
                     do {
                         try desk.save(col, creating: creating, newRow: rowName, placement: placement)
                         close()
-                    } catch { message = error.localizedDescription }
+                    } catch {
+                        desk.eventLog.record(.columns, "Колонка не сохранена", error: error)
+                        message = error.localizedDescription
+                    }
                 }.keyboardShortcut(.defaultAction)
                 .disabled(rowName?.trimmed.isEmpty == true || col.name.trimmed.isEmpty || (!col.fields.contains(.title) && !col.fields.contains(.key)))
             }.padding()
@@ -367,6 +376,7 @@ struct SettingsView: View {
                     Toggle("На всех рабочих столах", isOn: pref(\.spaces))
                 }
                 Section("Работа приложения") {
+                    Button("Журнал событий…", action: desk.showLog)
                     IntervalPicker(seconds: pref(\.interval))
                     Toggle("Открывать при входе в macOS", isOn: Binding(get: { startup }, set: { enabled in
                         do {

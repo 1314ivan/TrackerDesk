@@ -3,12 +3,16 @@ import Foundation
 @MainActor private final class TestVault: CredentialStore {
     var account: Connection?
     var denyRead = false
+    var denySave = false
     var denyRemoval = false
     func read() throws -> Connection? {
         if denyRead { throw DeskError("Test read failure") }
         return account
     }
-    func save(_ connection: Connection) { account = connection }
+    func save(_ connection: Connection) throws {
+        if denySave { throw DeskError("Private value: " + connection.token, diagnostic: .keychain(-1234)) }
+        account = connection
+    }
     func clear() throws {
         if denyRemoval { throw DeskError("Test erase failure") }
         account = nil
@@ -108,6 +112,8 @@ import Foundation
         try await storage(root.appending(path: "storage"))
         try await editing(root.appending(path: "editing"))
         try await access(root.appending(path: "access"))
+        try await connectionDiagnostics(root.appending(path: "connection-log"))
+        try await activityLog(root.appending(path: "events"))
         try await unboundDefaults(root.appending(path: "unbound-defaults"))
         try await profiles(root.appending(path: "profiles"))
         try await cancellation(root.appending(path: "cancellation"))
@@ -556,6 +562,93 @@ import Foundation
         precondition(desk.prefs.columns == before)
     }
 
+    private static func connectionDiagnostics(_ folder: URL) async throws {
+        let server = Server()
+        let vault = TestVault()
+        let desk = Desk(folder: folder, vault: vault, client: server.client)
+        let input = Connection(org: "PRIVATE_ORG", cloud: true, token: "secret-test-token")
+        await desk.restoreConnection()
+        var prefixed = input
+        prefixed.token = "OAuth " + input.token
+        desk.connect(prefixed) { _ in }
+        try await until { !desk.connecting }
+        precondition(server.requests.isEmpty && desk.eventLog.report.contains("префиксом OAuth"))
+        for code in [401, 403, 503] {
+            server.status = code
+            desk.connect(input) { _ in }
+            try await until { !desk.connecting }
+            let attempt = desk.eventLog.entries.suffix(3)
+            precondition(attempt.first!.message.contains("Проверить и сохранить") && attempt.first!.message.contains("Яндекс Cloud"))
+            precondition(attempt.dropFirst().first!.message.contains("HTTP \(code)"))
+            precondition(attempt.last!.message.contains("не сохранено") && vault.account == nil)
+        }
+        server.status = 200
+        vault.denySave = true
+        desk.connect(input) { _ in }
+        try await until { !desk.connecting }
+        let report = desk.eventLog.report
+        precondition(report.contains("HTTP 200") && report.contains("Связки ключей (-1234)"))
+        precondition(!report.contains(input.org) && !report.contains(input.token) && !report.contains("Private value"))
+        precondition(vault.account == nil)
+        desk.eventLog.clear()
+        precondition(desk.eventLog.entries.isEmpty && !desk.eventLog.report.contains("-1234"))
+        vault.denySave = false
+        desk.connect(input) { _ in }
+        try await until { desk.eventLog.report.contains("Задачи загружены") }
+        precondition(desk.eventLog.report.contains("Подключение сохранено"))
+        precondition(!desk.eventLog.report.contains("DEMO-"))
+        try desk.disconnect()
+        let requests = server.requests.count
+        for _ in 0..<EventLog.limit / 3 + 1 {
+            desk.connect(Connection()) { _ in }
+            try await until { !desk.connecting }
+        }
+        precondition(server.requests.count == requests)
+        precondition(desk.eventLog.entries.count == EventLog.limit)
+        precondition(desk.eventLog.report.contains("Запрос не отправлен"))
+        precondition(!desk.eventLog.report.contains("Задачи загружены"))
+        let offline = Desk(folder: folder, vault: TestVault()) { connection in
+            Tracker(connection: connection, schedule: RequestSchedule(spacing: .zero)) { _ in
+                throw URLError(.timedOut, userInfo: [NSLocalizedDescriptionKey: "PRIVATE_NETWORK_DETAIL"])
+            }
+        }
+        await offline.restoreConnection()
+        precondition(!offline.eventLog.report.contains("Проверить и сохранить"))
+        offline.connect(input) { _ in }
+        try await until { !offline.connecting }
+        precondition(offline.eventLog.report.contains("Ошибка сети (-1001)"))
+        precondition(!offline.eventLog.report.contains("PRIVATE_NETWORK_DETAIL"))
+        print("Connection log, safe copy, HTTP codes, Keychain errors and retention OK")
+    }
+
+    private static func activityLog(_ folder: URL) async throws {
+        let server = Server()
+        server.total = 3
+        let vault = TestVault()
+        vault.account = account
+        let desk = Desk(folder: folder, vault: vault, client: server.client)
+        await desk.restoreConnection()
+        let column = desk.prefs.columns[0]
+        desk.refresh(group: column.group)
+        try await until { desk.feeds.count == 3 && desk.feeds.values.allSatisfy { $0.snapshot != nil } }
+        desk.search("PRIVATE_QUERY", in: column.group)
+        desk.search("PRIVATE_QUERY_2", in: column.group)
+        let log = desk.eventLog
+        precondition(log.entries.filter { $0.area == .search }.count == 2)
+        precondition(log.entries.contains { $0.area == .panels })
+        precondition(!log.report.contains("PRIVATE_QUERY") && !log.report.contains(column.source))
+        desk.search("", in: column.group)
+        server.status = 403
+        desk.checkQuery(column)
+        try await until { !desk.testing }
+        let errors = log.entries.filter(\.isError)
+        precondition(errors.count == 1 && errors[0].area == .columns && errors[0].message.contains("403"))
+        precondition(log.report.contains("Проверить запрос") && log.report.contains("HTTP 403"))
+        log.clear()
+        precondition(log.entries.isEmpty && desk.canSearch && vault.account != nil)
+        print("Panel, search and column events, error filtering and privacy OK")
+    }
+
     private static func access(_ folder: URL) async throws {
         let server = Server()
         let vault = TestVault()
@@ -673,9 +766,11 @@ import Foundation
         server.hold = true
         desk.connect(account) { _ in preconditionFailure("Cancelled connection completed") }
         try await until { server.waiting != nil }
-        desk.cancelVerification()
+        desk.settingsClosed()
         server.release()
         try await Task.sleep(for: .milliseconds(50))
         precondition(vault.account == nil && desk.feeds.isEmpty && desk.previewMessage.isEmpty && !desk.testing)
+        precondition(desk.eventLog.entries.suffix(2).first!.message.contains("Окно настроек закрыто"))
+        precondition(desk.eventLog.entries.last!.message.contains("Проверка отменена"))
     }
 }

@@ -28,7 +28,7 @@ struct Vault: CredentialStore {
         let code = SecItemCopyMatching(query as CFDictionary, &item)
         if code == errSecItemNotFound { return nil }
         guard code == errSecSuccess, let bytes = item as? Data else {
-            throw DeskError("Нет доступа к Связке ключей (\(code)).")
+            throw DeskError("Нет доступа к Связке ключей (\(code)).", diagnostic: .keychain(code))
         }
         return try JSONDecoder().decode(Connection.self, from: bytes)
     }
@@ -38,7 +38,9 @@ struct Vault: CredentialStore {
         let fields = [kSecValueData as String: try JSONEncoder().encode(connection)]
         let code = SecItemUpdate(Self.record as CFDictionary, fields as CFDictionary)
         if code == errSecItemNotFound { return try insert(connection) }
-        guard code == errSecSuccess else { throw DeskError("Не удалось сохранить в Связке ключей (\(code)).") }
+        guard code == errSecSuccess else {
+            throw DeskError("Не удалось сохранить в Связке ключей (\(code)).", diagnostic: .keychain(code))
+        }
     }
 
     func insert(_ connection: Connection) throws {
@@ -46,13 +48,15 @@ struct Vault: CredentialStore {
         var item = Self.record
         item[kSecValueData as String] = try JSONEncoder().encode(connection)
         let code = SecItemAdd(item as CFDictionary, nil)
-        if code == errSecDuplicateItem { throw DeskError("Подключение уже сохранено.") }
-        guard code == errSecSuccess else { throw DeskError("Ошибка Связки ключей (\(code)).") }
+        if code == errSecDuplicateItem { throw DeskError("Подключение уже сохранено.", diagnostic: .keychain(code)) }
+        guard code == errSecSuccess else { throw DeskError("Ошибка Связки ключей (\(code)).", diagnostic: .keychain(code)) }
     }
 
     func clear() throws {
         let code = SecItemDelete(Self.record as CFDictionary)
-        guard code == errSecSuccess || code == errSecItemNotFound else { throw DeskError("Ошибка Связки ключей (\(code)).") }
+        guard code == errSecSuccess || code == errSecItemNotFound else {
+            throw DeskError("Ошибка Связки ключей (\(code)).", diagnostic: .keychain(code))
+        }
     }
 }
 
@@ -203,6 +207,8 @@ struct Feed {
     @Published private(set) var cleanupNeeded = false
     @Published private(set) var accessExpired = false
     @Published private(set) var connecting = false
+    let eventLog = EventLog()
+    var showLog: () -> Void = {}
     @Published private(set) var testing = false
     @Published private(set) var previewMessage = ""
     @Published private(set) var boardNotices = [UUID: String]()
@@ -243,6 +249,7 @@ struct Feed {
         store = SettingsStore(folder: folder)
         self.vault = vault
         self.client = client
+        eventLog.record(.app, "Запуск TrackerDesk")
         do {
             try store.prepare()
             retryCleanup()
@@ -251,19 +258,26 @@ struct Feed {
             } else {
                 newSettings = true
             }
-        } catch { recoveryNeeded = true }
+        } catch {
+            recoveryNeeded = true
+            eventLog.record(.app, "Не удалось прочитать настройки", error: error)
+        }
     }
 
     func restoreConnection() async {
         guard !readingCredentials, !connecting, connection == nil else { return }
         readingCredentials = true
         credentialError = nil
+        eventLog.record(.connection, "Чтение подключения из Связки ключей")
         defer { readingCredentials = false }
         do {
             let saved = try await vault.read()
+            eventLog.record(.connection, saved == nil ? "Сохранённого подключения нет" : "Подключение прочитано")
             bindDefaultColumns(to: saved)
             connection = saved
+            logLoadingBlock()
         } catch {
+            eventLog.record(.connection, "Не удалось прочитать подключение", error: error)
             credentialError = "Не удалось открыть сохранённое подключение. Повторите попытку и проверьте запрос macOS."
         }
     }
@@ -279,7 +293,10 @@ struct Feed {
             try store.write(next)
             newSettings = false
             prefs = next
-        } catch { recoveryNeeded = true }
+        } catch {
+            recoveryNeeded = true
+            eventLog.record(.app, "Не удалось сохранить начальные настройки", error: error)
+        }
     }
 
     func retryCleanup() {
@@ -315,10 +332,25 @@ struct Feed {
             try store.backupIfPresent()
             next.owner = connection.scope
             try commit(next)
-        } catch { warning = error.localizedDescription }
+            eventLog.record(.connection, useDefaults ? "Выбраны стандартные колонки" : "Подтверждены сохранённые колонки")
+        } catch {
+            eventLog.record(.connection, "Не удалось привязать колонки", error: error)
+            warning = error.localizedDescription
+        }
     }
 
-    func cancelVerification() {
+    private func logLoadingBlock() {
+        if recoveryNeeded { eventLog.record(.connection, "Загрузка приостановлена до восстановления настроек") }
+        else if needsBinding { eventLog.record(.connection, "Загрузка приостановлена до подтверждения колонок") }
+    }
+
+    func settingsClosed() {
+        if connecting { eventLog.record(.connection, "Окно настроек закрыто до завершения проверки") }
+        cancelVerification()
+    }
+
+    private func cancelVerification() {
+        if connecting { eventLog.record(.connection, "Проверка отменена. Подключение не сохранено") }
         verification?.cancel()
         verification = nil
         connecting = false
@@ -328,11 +360,15 @@ struct Feed {
         guard !readingCredentials, credentialError == nil else { return }
         cancelVerification()
         connecting = true
+        eventLog.verification(input, current: connection)
         verification = Task {
             var candidate = input
+            var verified = false
             do {
                 let user = try await client(candidate).verify()
                 try Task.checkCancellation()
+                verified = true
+                eventLog.record(.connection, "Проверка профиля · HTTP 200. Сохранение в Связке ключей")
                 candidate.userID = user
                 if let current = connection, current.userID == user,
                    current.org == candidate.org, current.cloud == candidate.cloud {
@@ -341,10 +377,14 @@ struct Feed {
                     candidate.scope = UUID()
                 }
                 try vault.save(candidate)
+                eventLog.record(.connection, "Подключение сохранено")
                 switchConnection(to: candidate)
+                logLoadingBlock()
                 completion("Подключено.")
             } catch {
                 guard !Task.isCancelled else { return }
+                eventLog.record(.connection, verified ? "Сбой записи в Связку ключей" : "Проверка профиля не пройдена", error: error)
+                eventLog.record(.connection, "Подключение не сохранено")
                 if let current = connection, current.token == candidate.token,
                    current.org == candidate.org, current.cloud == candidate.cloud, error is AccessError {
                     expireAccess()
@@ -358,14 +398,20 @@ struct Feed {
 
     func disconnect() throws {
         cancelVerification()
-        try vault.clear()
+        do { try vault.clear() }
+        catch {
+            eventLog.record(.connection, "Не удалось отключить аккаунт", error: error)
+            throw error
+        }
         switchConnection(to: nil)
+        eventLog.record(.connection, "Аккаунт отключён. Подключение удалено")
     }
 
     func eraseLocalData() throws {
         guard !readingCredentials else { throw DeskError("Дождитесь ответа Связки ключей.") }
         cancelVerification()
         try vault.clear()
+        eventLog.clear()
         cancelLoads()
         closeEditor()
         connection = nil
@@ -409,6 +455,7 @@ struct Feed {
     private func expireAccess() {
         cancelLoads()
         accessExpired = true
+        eventLog.record(.connection, "Доступ приостановлен. Задачи скрыты")
     }
 
     func cancelPreview() {
@@ -433,7 +480,10 @@ struct Feed {
             return values
         } catch AccessError.unauthorized {
             if !Task.isCancelled, self.connection?.scope == connection.scope,
-               self.connection?.token == connection.token { expireAccess() }
+               self.connection?.token == connection.token {
+                eventLog.record(.connection, "Загрузка справочника", error: AccessError.unauthorized)
+                expireAccess()
+            }
             throw AccessError.unauthorized
         }
     }
@@ -445,15 +495,18 @@ struct Feed {
             return
         }
         testing = true
+        eventLog.record(.columns, "«Проверить запрос»")
         preview = Task {
             do {
                 let query = try column.search()
                 let sample = try await client(connection).load(query, limit: 3)
                 try Task.checkCancellation()
+                eventLog.record(.columns, "Запрос проверен")
                 let keys = sample.issues.map(\.key).joined(separator: ", ")
                 previewMessage = "\(query.label) · \(sample.total ?? sample.issues.count) задач  " + keys
             } catch {
                 guard !Task.isCancelled else { return }
+                eventLog.record(.columns, "Не удалось проверить запрос", error: error)
                 if let access = error as? AccessError {
                     if access == .unauthorized { expireAccess() }
                     else { deny(column, error: access) }
@@ -480,7 +533,10 @@ struct Feed {
         var next = updated
         try next.validate()
         do { try store.write(next) }
-        catch { throw DeskError("Настройки не сохранены. Проверьте права на папку и место на диске.") }
+        catch {
+            eventLog.record(.app, "Не удалось записать настройки на диск", error: error)
+            throw DeskError("Настройки не сохранены. Проверьте права на папку и место на диске.")
+        }
         for col in prefs.columns {
             let updated = next.columns.first { $0.id == col.id }
             if col.group != updated?.group || prefs.window(for: col.group) != next.window(for: col.group) ||
@@ -510,8 +566,13 @@ struct Feed {
     func change(_ update: (inout Preferences) -> Void) {
         var next = prefs
         update(&next)
-        do { try commit(next) }
-        catch { warning = error.localizedDescription }
+        do {
+            try commit(next)
+            eventLog.record(.panels, "Настройки панелей сохранены")
+        } catch {
+            eventLog.record(.panels, "Изменения не применены", error: error)
+            warning = error.localizedDescription
+        }
     }
 
     func save(_ column: Column, creating: Bool, newRow: String? = nil,
@@ -539,6 +600,7 @@ struct Feed {
             next.columns.append(edited)
         }
         try commit(next)
+        eventLog.record(.columns, creating ? "Колонка добавлена" : "Колонка изменена")
     }
 
     func delete(_ id: UUID) throws {
@@ -552,12 +614,19 @@ struct Feed {
         next.columns.remove(at: index)
         if next.columns.allSatisfy(\.hidden) { next.columns[0].hidden = false }
         try commit(next)
+        eventLog.record(.columns, "Колонка удалена")
     }
 
     func search(_ text: String, in group: UUID) {
         let previous = searchTexts[group] ?? ""
         searchTexts[group] = text
         guard text.trimmed != previous.trimmed, canSearch else { return }
+        if text.trimmed.isEmpty {
+            eventLog.record(.search, "Поиск очищен")
+        } else if previous.trimmed.isEmpty {
+            eventLog.record(.search, "Поиск по колонкам панели")
+        }
+        var loading = false
         for col in prefs.columns where prefs.window(for: col.group) == group && !col.hidden && col.unavailable != true {
             if let board = prefs.boardID(for: col.group), blockedBoards.contains(board) { continue }
             jobs.removeValue(forKey: col.id)?.cancel()
@@ -578,21 +647,25 @@ struct Feed {
                 feeds[col.id] = feed
             } else {
                 feeds[col.id] = feed
+                loading = true
                 load(col, request: .refresh(pages: 1), debounce: true)
             }
         }
+        if !loading && !text.trimmed.isEmpty { eventLog.record(.search, "Поиск по загруженным задачам завершён") }
     }
 
     func loadMore(_ id: UUID, after page: Int) {
         guard let col = prefs.columns.first(where: { $0.id == id && !$0.hidden }),
               let snapshot = feeds[id]?.snapshot, snapshot.loadedPages == page, snapshot.hasNext,
               jobs[id] == nil else { return }
+        eventLog.record(.columns, "Загрузка следующей страницы")
         load(col, request: .more(snapshot))
     }
 
     private static let boardCheckInterval: TimeInterval = 5 * 60
 
     func boardSaved(_ boardID: Int, rowID: UUID) {
+        eventLog.record(.boards, "Группа из доски сохранена")
         boardJobs.removeValue(forKey: boardID)?.cancel()
         requestedRows.subtract(prefs.orderedRows.filter { $0.boardID == boardID }.map(\.id))
         boardChecks[boardID] = Date()
@@ -616,6 +689,7 @@ struct Feed {
                 for row in rows { try next.applyBoard(available, to: row.id) }
                 if next.rows != prefs.rows || next.columns != prefs.columns {
                     try commit(next, refreshAfterCommit: false)
+                    eventLog.record(.boards, "Изменения доски применены")
                 }
                 blockedBoards.remove(boardID)
                 let ids = Set(available.map(\.id))
@@ -632,6 +706,7 @@ struct Feed {
                 }
             } catch {
                 guard !Task.isCancelled, canSearch else { return }
+                eventLog.record(.boards, "Не удалось обновить доску", error: error)
                 let denied = error as? AccessError == .forbidden
                 if denied { blockedBoards.insert(boardID) }
                 for row in prefs.orderedRows where row.boardID == boardID {
@@ -652,6 +727,9 @@ struct Feed {
 
     func refresh(_ id: UUID? = nil, group: UUID? = nil, dueOnly: Bool = false, now: Date = Date()) {
         guard canSearch else { return }
+        if !dueOnly && id == nil {
+            eventLog.record(.panels, group == nil ? "Обновление всех панелей" : "Обновление панели")
+        }
         if id == nil {
             let targets = prefs.orderedRows.filter { group == nil || $0.window == group }
             if !dueOnly {
@@ -714,8 +792,13 @@ struct Feed {
                 try Task.checkCancellation()
                 feeds[id]?.snapshot = result
                 feeds[id]?.error = nil
+                if jobs.count == 1 && boardJobs.isEmpty && feeds.values.allSatisfy({ $0.error == nil }) {
+                    if text.isEmpty { eventLog.record(.columns, "Задачи загружены") }
+                    else { eventLog.record(.search, "Поиск завершён") }
+                }
             } catch {
                 if Task.isCancelled { return }
+                eventLog.record(text.isEmpty ? .columns : .search, text.isEmpty ? "Не удалось загрузить задачи" : "Ошибка поиска", error: error)
                 if let access = error as? AccessError {
                     if access == .unauthorized { expireAccess() }
                     else { deny(col, error: access) }

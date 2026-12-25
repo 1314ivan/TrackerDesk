@@ -8,6 +8,7 @@ import ServiceManagement
     private var status: NSStatusItem!
     private var settings: NSWindow?
     private var editor: NSWindow?
+    private var logWindow: NSWindow?
     private var timer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -34,9 +35,11 @@ import ServiceManagement
         add("Добавить доску…", #selector(newBoard))
         add("Новый виджет…", #selector(newPanel))
         add("Настройки…", #selector(configure), ",")
+        add("Журнал событий…", #selector(showEventLog), "l")
         menu.addItem(.separator())
         add("Завершить TrackerDesk", #selector(quit), "q")
         status.menu = menu
+        desk.showLog = { [weak self] in self?.showEventLog() }
         desk.editBoard = { [weak self] anchor, existing in self?.editBoard(anchor, existing: existing) }
         desk.createRow = { [weak self] anchor in
             self?.edit(Column(group: UUID(), name: "Новая колонка", source: ""), placement: RowPlacement(anchor: anchor))
@@ -132,11 +135,15 @@ import ServiceManagement
         for panel in panels.values { panel.reveal(on: screen) }
         NSApp.activate()
         primary?.makeKeyAndOrderFront(nil)
+        desk.eventLog.record(.panels, primary == nil ? "Нет панелей для показа" : "Панели показаны на текущем экране")
     }
     func applicationDidResignActive(_ notification: Notification) {
         for panel in panels.values where !panel.pinned { panel.level = panel.desktop }
     }
-    @objc func hide() { panels.values.forEach { $0.orderOut(nil) } }
+    @objc func hide() {
+        panels.values.forEach { $0.orderOut(nil) }
+        desk.eventLog.record(.panels, "Панели скрыты")
+    }
     @objc func refresh() { desk.refresh() }
     @objc func quit() { NSApp.terminate(nil) }
     @objc func newPanel() { edit(Column(group: UUID(), name: "Новая колонка", source: "")) }
@@ -158,8 +165,10 @@ import ServiceManagement
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
         if window === settings {
-            desk.cancelVerification()
+            desk.settingsClosed()
             settings = nil
+        } else if window === logWindow {
+            logWindow = nil
         } else if window === editor {
             desk.cancelPreview()
             editor = nil
@@ -184,6 +193,14 @@ import ServiceManagement
         panels.removeAll()
         UserDefaults.standard.removePersistentDomain(forName: id)
         quit()
+    }
+
+    @objc func showEventLog() {
+        if logWindow == nil {
+            logWindow = window("TrackerDesk · Журнал событий", height: 560, EventLogView(log: desk.eventLog))
+        }
+        NSApp.activate()
+        logWindow?.makeKeyAndOrderFront(nil)
     }
 
     @objc func configure() {

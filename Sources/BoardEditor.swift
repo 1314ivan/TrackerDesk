@@ -56,6 +56,7 @@ struct BoardEditor: View {
         message = ""
         do {
             boards = try await desk.catalog { try await $0.boards() }
+            desk.eventLog.record(.boards, boards.isEmpty ? "Список досок пуст" : "Список досок загружен")
             loading = false
             if let id = existing?.boardID {
                 guard let found = boards.first(where: { $0.id == id }) else {
@@ -64,7 +65,10 @@ struct BoardEditor: View {
                 select(found)
             } else if matches.count == 1 { select(matches[0]) }
         } catch {
-            if !Task.isCancelled { message = error.localizedDescription; loading = false }
+            if Task.isCancelled { return }
+            desk.eventLog.record(.boards, "Не удалось получить доску", error: error)
+            message = error.localizedDescription
+            loading = false
         }
     }
 
@@ -73,6 +77,7 @@ struct BoardEditor: View {
             let result = try await desk.catalog { try await $0.boardColumns(id) }
             guard board?.id == id else { return }
             columns = result
+            desk.eventLog.record(.boards, supported.isEmpty ? "Нет доступных колонок" : "Колонки доски загружены")
             let ids = Set(supported.map(\.id))
             if let existing {
                 let current = existing.members(desk.prefs)
@@ -85,6 +90,7 @@ struct BoardEditor: View {
             if ids.isEmpty { message = "На доске нет доступных колонок по статусам." }
         } catch {
             if Task.isCancelled || board?.id != id { return }
+            desk.eventLog.record(.boards, "Не удалось получить колонки доски", error: error)
             message = error.localizedDescription
         }
         loading = false
@@ -184,7 +190,10 @@ struct BoardEditor: View {
                         try desk.saveBoard(board, columns: supported, placement: placement,
                                            editing: existing, selection: mode == .custom ? selected : nil)
                         close()
-                    } catch { message = error.localizedDescription }
+                    } catch {
+                        desk.eventLog.record(.boards, "Группа не сохранена", error: error)
+                        message = error.localizedDescription
+                    }
                 }.keyboardShortcut(.defaultAction).disabled(loading || supported.isEmpty || (mode == .custom && selected.isEmpty) || !desk.canSearch)
             }.padding()
         }
