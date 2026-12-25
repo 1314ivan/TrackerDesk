@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TrackerDesk · Добавление доски</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#e8eff9 radial-gradient(ellipse at 82% 0,#e4f8fa,transparent 58%) fixed;color:#20293d;font:14px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+button,input,select{font:inherit;color:inherit;accent-color:#096cef}
+button,select{cursor:pointer}
+button{border:none;background:none;border-radius:8px;font-weight:500;min-height:32px;padding:7px 12px}
+button:hover{background:#d9e6f9}
+.primary,.primary:hover{color:white;background:#096cef}
+.primary:hover{background:#005fd7}
+button:disabled{opacity:.42;cursor:default}
+input[type=search],select{width:100%;border:1px solid #d5deed;background:white;border-radius:9px;padding:9px 10px}
+:focus-visible{outline:3px solid #2193ff77;outline-offset:1px}
+h1,h2,h3,p{margin:0}
+small,.muted{color:#5d6b84;font-size:13px;font-weight:400}
+body>header,main{max-width:1180px;width:94%;margin:auto}
+header,footer,.line,nav,.tools{display:flex;align-items:center;gap:10px}
+header,footer,.line{justify-content:space-between}
+body>header{padding:25px 0 18px}
+.brand{font-size:19px;font-weight:700;letter-spacing:-.4px;display:flex;align-items:center;gap:10px}
+.icon{display:inline-flex;gap:3px;background:linear-gradient(140deg,#335a9b,#101638);border-radius:9px;padding:7px;height:34px}
+.icon i{width:5px;border-top:4px solid #4ccffa;background:white;border-radius:2px}
+.icon i:nth-child(2){height:70%;border-color:#ff9739}
+.icon i:last-child{height:86%;border-color:#64e3bb}
+main{border-radius:22px;border:1px solid #fff;background:#f4f7fdef;overflow:hidden;box-shadow:0 15px 50px #19396b16;margin-bottom:36px}
+main>header{padding:15px 20px;flex-wrap:wrap;border-bottom:1px solid #dce4ef;background:#fff9}
+nav{gap:4px;overflow:auto;max-width:100%}
+nav button{white-space:nowrap;color:#52617d}
+nav .active{color:#0a5bc1;background:#e1eeff;font-weight:600}
+.tools{flex:1;min-width:220px}
+.tools input{max-width:310px;margin-left:auto}
+section{padding:16px 21px 20px;border-bottom:1px solid #dce4ef}
+section:last-child{border:0}
+h2{font-size:17px}
+h3{font-size:14px;display:flex;align-items:center;gap:8px;margin:6px 6px 10px}
+h3:before{content:'';width:9px;height:9px;border-radius:50%;background:var(--tint)}
+h3 small{background:#e2eafa;padding:2px 6px;border-radius:5px}
+.lanes{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(238px,1fr);gap:14px;overflow-x:auto;padding:12px 0 4px;scrollbar-color:#bbcadf transparent}
+article{padding:13px 15px;background:white;border-radius:12px;box-shadow:0 1px 3px #1629450e;margin-bottom:8px;font-weight:500;line-height:1.35}
+article small{display:block;font:12px ui-monospace,monospace;margin-bottom:6px}
+dialog{padding:0;border:1px solid #fff;border-radius:22px;box-shadow:0 24px 80px #102e6040;width:min(580px,95vw);max-height:95vh;color:inherit}
+dialog::backdrop{background:#14284838;backdrop-filter:blur(4px)}
+form{padding:23px 26px 18px}
+h1{font-size:22px;letter-spacing:-.5px}
+label,.label{display:block;margin:18px 0 8px;font-weight:600}
+#choices{margin-top:5px;max-height:134px;overflow:auto}
+#choices button{display:flex;width:100%;justify-content:space-between;text-align:left}
+#choices .selected{color:#075ec9;background:#eaf3ff}
+.segment{display:flex;background:#eef2f8;padding:3px;border-radius:10px;gap:2px}
+.segment button{flex:1;font-size:13px;padding:6px;min-height:30px}
+.segment [aria-pressed=true]{background:white;box-shadow:0 1px 4px #20326522;font-weight:600}
+#columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 12px;margin:9px 0}
+#columns label{display:flex;font-size:13px;align-items:center;gap:7px;margin:0;padding:4px;background:#f6f8fc;border-radius:7px;font-weight:500;cursor:pointer}
+#columns input{width:16px;height:16px}
+#columns small{margin-left:auto;margin-right:5px}
+#where{margin-top:12px}
+#position{display:flex;gap:9px;margin-top:8px}
+#position select{flex:1;min-width:0}
+#summary{padding:13px 0;color:#446180;font-size:13px;line-height:1.5}
+footer{padding-top:14px;border-top:1px solid #dde4ef}
+#hint{padding:12px 20px 0;font-size:13px;color:#0c62bd}
+[hidden]{display:none!important}
+@media(max-width:570px){form{padding:14px}#columns{grid-template-columns:1fr}#position{flex-direction:column}.tools{flex-wrap:wrap}.tools input{max-width:100%}header{flex-wrap:wrap}}
+</style>
+<body>
+<header><div class="brand"><span class="icon"><i></i><i></i><i></i></span>TrackerDesk</div>
+<small>Прототип · вымышленные задачи</small><button onclick="resetDemo()">Начать заново</button></header>
+<main>
+<header><nav id="tabs"></nav><div class="tools"><input type="search" id="search" placeholder="Поиск по вкладке" aria-label="Поиск по вкладке"><button class="primary" onclick="openPicker()">＋ Добавить доску</button></div></header>
+<div id="hint" role="status" hidden></div>
+<div id="rows"></div>
+</main>
+<dialog id="picker" aria-labelledby="heading">
+<form id="wizard">
+<header><h1 id="heading">Добавить доску</h1><button type="button" aria-label="Закрыть" onclick="picker.close()">✕</button></header>
+<label for="query">Доска Трекера</label>
+<input id="query" type="search" placeholder="Название, ID или ссылка на доску" autocomplete="off">
+<div id="choices"></div>
+<div id="setup">
+<div class="line"><span class="label">Колонки</span><div><small id="count"></small> <button type="button" id="clearCols">Снять все</button></div></div>
+<div class="segment" id="modes"><button type="button" data-mode="all">Все как на доске</button><button type="button" data-mode="custom">Выбрать вручную</button></div>
+<div id="columns"></div>
+<div class="label">Куда добавить</div>
+<div class="segment" id="places"><button type="button" data-place="new">Новая вкладка</button><button type="button" data-place="same">В существующую</button></div>
+<div id="where">
+<select aria-label="Вкладка" id="destination"></select>
+<div id="position"><select id="side" aria-label="Положение"><option value="after">Ниже группы</option><option value="before">Выше группы</option></select><select id="anchor" aria-label="Группа"></select></div>
+</div>
+</div>
+<p id="summary" role="status"></p>
+<footer><button type="button" onclick="picker.close()">Отмена</button><button id="submit" class="primary">Добавить</button></footer>
+</form>
+</dialog>
+<script>
+const $=id=>document.getElementById(id)
+const picker=$('picker')
+const names=['Открыт','В работе','Возвращен в работу','Требуется информация','Ревью','Можно тестировать','Закрыто (не слито)','Закрыт','Отменено']
+const boards=[
+ {id:34,title:'Разработка · декабрь',names},
+ {id:35,title:'Разработка · январь',names:names.filter((_,i)=>[0,1,4,5,7].includes(i))},
+ {id:17,title:'Поддержка',names:['Новые','В работе','Ожидают ответа','Завершены']}
+]
+const samples=['Уточнить сроки запуска','Проверить сборку для macOS','Согласовать макеты','Проверить поиск по названию','Обновить справку','Подготовить заметки к выпуску','Уточнить текст уведомления','Проверить тёмную тему','Обновить иконку','Настроить сборку','Добавить горячие клавиши','Собрать отзывы о версии']
+const colors=['#128fff','#ef9429','#37bd84','#8662dd']
+let tabs,active,board,mode,place,selected,editing
+function element(tag,text,cls){
+ const e=document.createElement(tag);e.textContent=text;if(cls)e.className=cls;return e
+}
+function button(text,action,cls){
+ const b=element('button',text,cls);b.type='button';b.onclick=action;return b
+}
+function resetDemo(){
+ tabs=[{name:'Мои задачи',search:'',groups:[{title:'Личное',cols:['В работе','Требуют внимания','Открытые']}] }]
+ active=0;render();openPicker()
+}
+function render(message=''){
+ const current=tabs[active]
+ $('tabs').replaceChildren(...tabs.map((tab,i)=>button(tab.name,()=>{active=i;render()},i===active?'active':'')))
+ $('search').value=current.search
+ $('hint').textContent=message;$('hint').hidden=!message
+ const term=current.search.trim().toLowerCase()
+ $('rows').replaceChildren()
+ current.groups.forEach((g,index)=>{
+  const row=element('section',''),header=element('header',''),controls=element('div','')
+  const title=button((g.folded?'▸ ':'▾ ')+g.title,()=>{g.folded=!g.folded;render()})
+  title.setAttribute('aria-expanded',!g.folded)
+  const move=(d)=>{current.groups.splice(index,1);current.groups.splice(index+d,0,g);render()}
+  if(index>0)controls.append(button('↑ Выше',()=>move(-1)))
+  if(index<current.groups.length-1)controls.append(button('↓ Ниже',()=>move(1)))
+  if(g.board)controls.append(button('Колонки',()=>openPicker(g)))
+  header.append(title,controls);row.append(header);$('rows').append(row)
+  if(g.folded)return
+  const lanes=element('div','','lanes');row.append(lanes)
+  g.cols.forEach(name=>{
+   const i=(g.board?.names??g.cols).indexOf(name)
+   const lane=element('div',''),label=element('h3',name)
+   label.style.setProperty('--tint',colors[i%4]);lane.append(label)
+   let found=0
+   for(let j=0;j<2;j++){
+    const seed=(g.board?.id??1)*20+i*2+j
+    const key='DEMO-'+seed,text=samples[seed%samples.length]
+    if(!(key+' '+text).toLowerCase().includes(term))continue
+    const card=element('article',text);card.prepend(element('small',key));lane.append(card);found++
+   }
+   label.append(element('small',String(found)))
+   if(!found)lane.append(element('small','Совпадений нет'))
+   lanes.append(lane)
+  })
+ })
+}
+$('search').oninput=()=>{tabs[active].search=$('search').value;render()}
+function choose(b){
+ board=b;mode='all';selected=new Set(b?.names??[]);showChoices();update()
+}
+function showChoices(){
+ const term=$('query').value.trim().toLowerCase()
+ const id=term.match(/(?:^|\/agile\/board\/)(\d+)(?:[/?#].*)?$/)?.[1]
+ const list=boards.filter(b=>id?String(b.id)===id:b.title.toLowerCase().includes(term))
+ $('choices').replaceChildren()
+ for(const b of list){
+  const item=button((board===b?'✓  ':'')+b.title,()=>choose(b),board===b?'selected':'')
+  item.append(element('small','№ '+b.id));$('choices').append(item)
+ }
+ if(!list.length)$('choices').append(element('small','В демо доступны доски 34, 35 и 17.'))
+ return list
+}
+function changeTab(){
+ $('anchor').replaceChildren(...tabs[+$('destination').value].groups.map((g,i)=>new Option(g.title,i)))
+ update()
+}
+function openPicker(group){
+ editing=group;place=group||tabs[active].groups.length>1?'same':'new'
+ $('heading').textContent=group?'Колонки группы «'+group.title+'»':'Добавить доску'
+ $('query').value='';$('destination').replaceChildren(...tabs.map((t,i)=>new Option(t.name,i)))
+ $('destination').value=String(active);$('side').value='after'
+ board=group?.board??boards[0];mode=group?.mode??'all';selected=new Set(group?.cols??board.names)
+ for(const el of [$('query'),$('choices'),document.querySelector('label[for=query]'),$('places'),$('places').previousElementSibling])el.hidden=!!group
+ showChoices();changeTab();picker.showModal()
+}
+function update(){
+ $('setup').hidden=!board
+ $('submit').disabled=!board
+ if(!board){$('summary').textContent='Выберите доску из списка.';return}
+ for(const b of document.querySelectorAll('[data-mode]'))b.setAttribute('aria-pressed',mode===b.dataset.mode)
+ for(const b of document.querySelectorAll('[data-place]'))b.setAttribute('aria-pressed',place===b.dataset.place)
+ $('columns').replaceChildren()
+ for(const n of board.names){
+  const label=element('label',''),box=document.createElement('input')
+  box.type='checkbox';box.checked=mode==='all'||selected.has(n)
+  box.onchange=()=>{
+   if(mode==='all'){mode='custom';selected=new Set(board.names)}
+   if(box.checked)selected.add(n);else selected.delete(n)
+   const i=board.names.indexOf(n);update();$('columns').querySelectorAll('input')[i].focus()
+  }
+  label.append(box,n);$('columns').append(label)
+ }
+ const count=mode==='all'?board.names.length:selected.size
+ $('count').textContent='Выбрано '+count+' из '+board.names.length
+ $('clearCols').disabled=count===0
+ $('where').hidden=place==='new'||!!editing
+ const tab=tabs[+$('destination').value],anchor=tab.groups[+$('anchor').value]
+ const duplicate=!editing&&(place==='new'?tabs.some(t=>t.name===board.title):tab.groups.some(g=>g.board?.id===board.id))
+ $('summary').textContent=duplicate?'Эта доска уже добавлена. Измените колонки существующей группы или выберите другое место.':!count?'Выберите хотя бы одну колонку.':editing?'Порядок колонок сохранится как в Трекере.':place==='new'?'Новая вкладка «'+board.title+'». Текущая вкладка останется без изменений.':'Группа «'+board.title+'» появится '+($('side').value==='after'?'ниже':'выше')+' группы «'+anchor.title+'».'
+ $('submit').disabled=!count||duplicate
+ $('submit').textContent=editing?'Сохранить':place==='new'?'Создать вкладку':'Добавить группу'
+}
+$('query').oninput=()=>{const list=showChoices();choose(list.length===1?list[0]:null)}
+$('destination').onchange=changeTab
+$('side').onchange=$('anchor').onchange=update
+$('clearCols').onclick=()=>{mode='custom';selected.clear();update()}
+for(const b of document.querySelectorAll('[data-mode]'))b.onclick=()=>{mode=b.dataset.mode;update()}
+for(const b of document.querySelectorAll('[data-place]'))b.onclick=()=>{place=b.dataset.place;update()}
+$('wizard').onsubmit=e=>{
+ e.preventDefault();if($('submit').disabled)return
+ const g={title:board.title,board,mode,cols:board.names.filter(n=>mode==='all'||selected.has(n))}
+ if(editing)Object.assign(editing,g)
+ else if(place==='new'){tabs.push({name:g.title,groups:[g],search:''});active=tabs.length-1}
+ else{active=+$('destination').value;tabs[active].groups.splice(+$('anchor').value+Number($('side').value==='after'),0,g)}
+ picker.close();render(g.title+' · Выбрано колонок — '+g.cols.length+(g.cols.length>3?'. Листайте вправо, чтобы увидеть остальные.':''))
+}
+resetDemo()
+</script>
+</body></html>
