@@ -14,9 +14,10 @@ struct IntervalPicker: View {
     }
 }
 
-private struct QueuePicker: View {
+struct QueuePicker: View {
     @ObservedObject var desk: Desk
     @Binding var selection: String?
+    var emptyTitle = "Все очереди"
     @LocalState private var queues = [TrackerQueue]()
     @LocalState private var loading = false
     @LocalState private var errorMessage = ""
@@ -25,7 +26,7 @@ private struct QueuePicker: View {
     var body: some View {
         HStack {
             Picker("Очередь", selection: $selection) {
-                Text("Все очереди").tag(String?.none)
+                Text(emptyTitle).tag(String?.none)
                 if let selection, !queues.contains(where: { $0.key == selection }) {
                     Text(selection).tag(Optional(selection))
                 }
@@ -440,6 +441,7 @@ struct SettingsView: View {
                     if !eraseError.isEmpty { Text(eraseError).foregroundStyle(.red) }
                 }
             }.tabItem { Text("Подключение") }.tag(1)
+            ActionSettings(desk: desk).tabItem { Text("Действия") }.tag(2)
         }.formStyle(.grouped).padding(10)
         .onChange(of: desk.connection?.scope, initial: true) {
             account.org = desk.connection?.org ?? ""

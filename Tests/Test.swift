@@ -79,6 +79,7 @@ import AppKit
     static func main() async throws {
         checkPanelPlacement()
         try checkAppearance()
+        try checkActions()
         try checkColumnSearch()
         try checkQueueQueries()
         func check(_ input: String, _ key: String, _ value: String) throws {

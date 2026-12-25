@@ -144,8 +144,11 @@ struct Preferences: Codable {
     var spaces = true
     var columns = Column.initial()
     var rows: [PanelRow]?
+    var issueActions: [IssueAction]?
+    var actionProjects: [ActionProject]?
 
     mutating func validate() throws {
+        try validateActions()
         guard Self.intervals.contains(interval), (0.1...1).contains(opacity),
               ["Системная", "Светлая", "Тёмная"].contains(theme),
               Set(columns.map(\.id)).count == columns.count else {

@@ -25,6 +25,9 @@ struct ActionIcon: View {
 }
 
 struct Card: View {
+    let desk: Desk
+    let actions: [IssueAction]
+    let projects: [ActionProject]
     let issue: Issue
     let column: Column
     let glass: Bool
@@ -101,6 +104,29 @@ struct Card: View {
         .onHover { hover = $0 }
         .contextMenu {
             Button("Открыть в Трекере") { NSWorkspace.shared.open(issue.url) }
+            if !actions.isEmpty {
+                Divider()
+                ForEach(actions) { action in
+                    let paths = action.paths(for: issue, in: projects)
+                    let icon = action.target == .desktop ? "sparkles" : "terminal"
+                    let title = action.menuTitle(paths: paths)
+                    if paths.count > 1 {
+                        Menu(title, systemImage: icon) {
+                            ForEach(paths, id: \.self) { path in
+                                let name = URL(fileURLWithPath: path).lastPathComponent
+                                let duplicate = paths.filter { URL(fileURLWithPath: $0).lastPathComponent == name }.count > 1
+                                Button(duplicate ? path : name) {
+                                    desk.launch(action, issue: issue, path: path)
+                                }
+                            }
+                        }
+                    } else {
+                        Button(title, systemImage: icon) {
+                            desk.launch(action, issue: issue, path: paths.first)
+                        }
+                    }
+                }
+            }
             Divider()
             Button("Скопировать ключ") { copy(issue.key) }
             Button("Скопировать название") { copy(issue.summary) }
@@ -140,6 +166,8 @@ private struct Lane: View {
 
     var body: some View {
         let issues = feed.snapshot?.issues ?? []
+        let actions = desk.prefs.actions.filter(\.enabled)
+        let projects = desk.prefs.projects
         VStack(spacing: glass ? 2 : 8) {
             HStack(spacing: 6) {
                 ColumnHeading(column: column, feed: feed, glass: glass)
@@ -166,7 +194,8 @@ private struct Lane: View {
                             if glass && issue.id != issues.first?.id {
                                 Color.white.opacity(0.23).frame(height: 0.5).padding(.horizontal, 8)
                             }
-                            Card(issue: issue, column: column, glass: glass)
+                            Card(desk: desk, actions: actions, projects: projects, issue: issue,
+                                 column: column, glass: glass)
                         }
                         if let snapshot = feed.snapshot, snapshot.hasNext {
                             if feed.loading {
